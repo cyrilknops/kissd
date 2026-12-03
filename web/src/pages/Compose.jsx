@@ -202,6 +202,32 @@ export default function Compose() {
                 </div>
               </div>
               <div className="dim mono compose-services">{p.services.join(', ')}</div>
+              {p.infisical && (
+                <div className="compose-secrets">
+                  <span
+                    className="pill healthy"
+                    title="kissd reads the secrets for this project from Infisical on each compose run."
+                  >
+                    Infisical {p.infisical.path}
+                    {p.infisical.env ? ` (${p.infisical.env})` : ''}
+                  </span>
+                  {p.infisical.envFilePresent && (
+                    <span
+                      className="pill restarting"
+                      title="Infisical values override .env. Remove .env when the project works."
+                    >
+                      .env still present
+                    </span>
+                  )}
+                </div>
+              )}
+              {p.infisicalError && (
+                <div className="compose-secrets">
+                  <span className="pill unhealthy" title={p.infisicalError}>
+                    Invalid .infisical
+                  </span>
+                </div>
+              )}
               {p.files.map((f) => (
                 <button
                   key={f}

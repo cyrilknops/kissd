@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateMetricsSettings } from './metrics-store.js';
+import { DEFAULT_SETTINGS as INFISICAL_DEFAULTS, validateSettings as validateInfisical } from './infisical.js';
 
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const FILE = path.join(DATA_DIR, 'settings.json');
@@ -21,6 +22,9 @@ export const DEFAULTS = {
   // Private registry logins, applied to every `docker` the panel runs.
   // Each entry is { server, username, password }; see registry.js.
   registries: [],
+  // Machine identity that reads compose secrets from Infisical. Used only for
+  // projects with a .infisical marker file; see infisical.js.
+  infisical: { ...INFISICAL_DEFAULTS },
   alerts: {
     enabled: true,
     pollSeconds: 30,
@@ -50,6 +54,7 @@ export const DEFAULTS = {
 const SECRET_FIELDS = [
   ['ntfy', 'token'],
   ['ntfy', 'password'],
+  ['infisical', 'clientSecret'],
 ];
 
 function isObject(v) {
@@ -166,6 +171,13 @@ export function applyPatch(patch) {
     delete merged[section][`${field}Hint`];
   }
   merged.registries = mergeRegistries(current.registries, patch?.registries ?? current.registries);
+  merged.infisical = validateInfisical(merged.infisical);
+  // Do not send a stored client secret to a new domain. A domain change keeps
+  // the secret only when the same patch gives a new one.
+  const previousDomain = current.infisical?.domain || '';
+  if (merged.infisical.domain !== previousDomain && !patch?.infisical?.clientSecret) {
+    merged.infisical.clientSecret = '';
+  }
   return save(merged);
 }
 

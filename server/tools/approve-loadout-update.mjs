@@ -2,7 +2,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { projects } from '../src/compose.js';
+import { projects, secretsFor } from '../src/compose.js';
+import { isComposeCommand } from '../src/infisical.js';
 import { runCommand, assertIdle, readPolicy } from '../src/guarded-updates.js';
 import { buildLoadoutPolicy } from '../src/loadout-policy.js';
 import * as registry from '../src/registry.js';
@@ -35,7 +36,13 @@ const handle = await fs.open(lock, 'wx', 0o600);
 await handle.writeFile(JSON.stringify({ id, operation: 'approval' }));
 await handle.close();
 try {
-  const run = (argv) => runCommand(argv, { cwd: project.workdir, env: registry.env() });
+  // Same values as a guarded update, so the configuration hash matches.
+  const secrets = await secretsFor(project.workdir);
+  const run = (argv) =>
+    runCommand(argv, {
+      cwd: project.workdir,
+      env: registry.env(isComposeCommand(argv) ? secrets.env : undefined),
+    });
   const config = JSON.parse(
     (
       await run([

@@ -14,6 +14,15 @@ import {
   SELF_NAME,
 } from './docker.js';
 import * as registry from './registry.js';
+import * as settingsStore from './config.js';
+import {
+  MARKER,
+  InfisicalError,
+  readMarker,
+  projectSecrets,
+  maskStream,
+  isComposeCommand,
+} from './infisical.js';
 import {
   readPolicy,
   policySummary,
@@ -63,8 +72,45 @@ export async function projects() {
     files: e.files.sort(),
   }));
   return (
-    await Promise.all(result.map(async (p) => ({ ...p, updatePolicy: await policySummary(p) })))
+    await Promise.all(
+      result.map(async (p) => ({
+        ...p,
+        updatePolicy: await policySummary(p),
+        ...(await infisicalSummary(p.workdir)),
+      })),
+    )
   ).sort((a, b) => a.project.localeCompare(b.project));
+}
+
+// What the Compose page shows about the Infisical marker. No values.
+async function infisicalSummary(workdir) {
+  try {
+    const marker = await readMarker(workdir);
+    if (!marker) return { infisical: null };
+    const envFilePresent = await fs.access(path.join(workdir, '.env')).then(
+      () => true,
+      () => false,
+    );
+    return { infisical: { path: marker.path, env: marker.env, envFilePresent } };
+  } catch (err) {
+    return { infisical: null, infisicalError: err.message };
+  }
+}
+
+// The secrets for one compose run of a project. A project without a marker
+// gets an empty set. Throws (fail closed) when the marker is invalid or
+// Infisical does not answer, so the caller runs no compose command.
+export async function secretsFor(workdir) {
+  return projectSecrets(workdir, settingsStore.load().infisical);
+}
+
+// kissd itself is updated by a detached run on the host, which does not get
+// the values. Refuse a marker there instead of starting kissd without them.
+async function refuseMarkerOnSelf(project) {
+  if (await readMarker(project.workdir))
+    throw new InfisicalError(
+      `The project that runs kissd cannot use ${MARKER}. Remove the file from that project.`,
+    );
 }
 
 // The set of files that may be touched, straight from the live labels.
@@ -103,10 +149,10 @@ export async function read(filePath) {
   };
 }
 
-function runCompose(args, cwd) {
+function runCompose(args, cwd, extraEnv) {
   return new Promise((resolve) => {
     let out = '';
-    const child = spawn('docker', args, { cwd, env: registry.env() });
+    const child = spawn('docker', args, { cwd, env: registry.env(extraEnv) });
     child.stdout.on('data', (d) => {
       out += d.toString();
     });
@@ -153,16 +199,23 @@ export async function write(filePath, content, expectedMtimeMs) {
     return { saved: false, unchanged: true, project: project.project };
   }
 
+  // Before the file changes: a project with a marker needs its values to
+  // validate ${VAR} references, and fails closed without them.
+  const secrets = await secretsFor(project.workdir);
   const backupPath = await backup(project, filePath, previous);
   await fs.writeFile(filePath, content, 'utf8');
 
-  const check = await runCompose(composeArgs(project, 'config', ['-q']), project.workdir);
+  const check = await runCompose(
+    composeArgs(project, 'config', ['-q']),
+    project.workdir,
+    secrets.env,
+  );
   if (check.code !== 0) {
     await fs.writeFile(filePath, previous, 'utf8');
     return {
       saved: false,
       valid: false,
-      error: check.out.trim().slice(0, 2000) || 'compose config failed',
+      error: secrets.mask(check.out.trim()).slice(0, 2000) || 'compose config failed',
       rolledBack: true,
       project: project.project,
     };
@@ -187,23 +240,26 @@ async function findProject(projectName) {
 
 // Runs compose steps in order, streaming their combined output, and stops at
 // the first one that fails. Resolves with the final exit code.
-function streamSteps(project, steps, onData) {
+export function streamSteps(project, steps, onData, secrets = { env: {}, mask: String }) {
   return new Promise((resolve) => {
+    const out = maskStream(onData, secrets.mask);
     const runStep = (idx) => {
       if (idx >= steps.length) return resolve(0);
       const args = steps[idx];
       onData(`$ docker ${args.join(' ')}\n\n`);
       const child = spawn('docker', args, {
         cwd: project.workdir,
-        env: registry.env(),
+        env: registry.env(secrets.env),
       });
-      child.stdout.on('data', (d) => onData(d.toString()));
-      child.stderr.on('data', (d) => onData(d.toString()));
+      child.stdout.on('data', (d) => out.write(d.toString()));
+      child.stderr.on('data', (d) => out.write(d.toString()));
       child.on('error', (err) => {
-        onData(`\nfailed to run docker: ${err.message}\n`);
+        out.flush();
+        onData(`\nfailed to run docker: ${secrets.mask(err.message)}\n`);
         resolve(1);
       });
       child.on('close', (code) => {
+        out.flush();
         if (code !== 0) return resolve(code ?? 1);
         runStep(idx + 1);
       });
@@ -218,7 +274,8 @@ export async function apply(projectName, onData) {
   return withMaintenance(async () => {
     await assertPlainAction(project);
     if (project.hasSelf) await ensureNoGuardedRuns();
-    return streamSteps(project, [composeArgs(project, 'up', ['-d'])], onData);
+    const secrets = await secretsFor(project.workdir);
+    return streamSteps(project, [composeArgs(project, 'up', ['-d'])], onData, secrets);
   });
 }
 
@@ -232,11 +289,13 @@ export async function update(projectName, onData) {
   const project = await findProject(projectName);
   const policy = await readPolicy(project);
   if (policy) {
+    const secrets = await secretsFor(project.workdir);
     const run = (argv, options = {}) =>
       runCommand(argv, {
         ...options,
         cwd: options.cwd ?? project.workdir,
-        env: registry.env(),
+        // Only compose commands get the values; policy checks do not.
+        env: registry.env(isComposeCommand(argv) ? secrets.env : undefined),
       });
     const updater = createGuardedUpdater({
       run,
@@ -251,12 +310,13 @@ export async function update(projectName, onData) {
         return docker.getContainer(ids[0]).inspect();
       },
     });
-    return updater.update(project, policy, onData);
+    return updater.update(project, policy, (line) => onData(secrets.mask(line)));
   }
   return withMaintenance(async () => {
     await assertIdle(project);
 
     if (project.hasSelf) {
+      await refuseMarkerOnSelf(project);
       await ensureNoGuardedRuns();
       onData(`This project runs kissd itself (${SELF_NAME}).\n`);
       onData('Handing the compose run to the host so it survives this container being replaced.\n');
@@ -265,10 +325,12 @@ export async function update(projectName, onData) {
       return DETACHED;
     }
 
+    const secrets = await secretsFor(project.workdir);
     return streamSteps(
       project,
       [composeArgs(project, 'pull'), composeArgs(project, 'up', ['-d'])],
       onData,
+      secrets,
     );
   });
 }
@@ -283,6 +345,7 @@ export async function restart(projectName, onData) {
     await assertPlainAction(project);
 
     if (project.hasSelf) {
+      await refuseMarkerOnSelf(project);
       await ensureNoGuardedRuns();
       onData(`This project runs kissd itself (${SELF_NAME}).\n`);
       onData('Handing the compose run to the host so it survives kissd restarting.\n');
@@ -291,7 +354,8 @@ export async function restart(projectName, onData) {
       return DETACHED;
     }
 
-    return streamSteps(project, [composeArgs(project, 'restart')], onData);
+    const secrets = await secretsFor(project.workdir);
+    return streamSteps(project, [composeArgs(project, 'restart')], onData, secrets);
   });
 }
 

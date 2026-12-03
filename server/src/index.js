@@ -13,6 +13,13 @@ import * as alerts from './alerts.js';
 import * as system from './system.js';
 import * as claude from './claude.js';
 import * as compose from './compose.js';
+import { secretsFor } from './compose.js';
+import {
+  InfisicalError,
+  readMarker,
+  testConnection as testInfisical,
+  validateSettings as validateInfisical,
+} from './infisical.js';
 import * as registry from './registry.js';
 import * as mute from './mute.js';
 import * as metrics from './metrics.js';
@@ -194,6 +201,11 @@ app.post('/api/containers/:id/update', auth.requireAuth, async (req, res) => {
     const release = muteWhile(keys, name, 'An update is running.');
     try {
       if (name === dockerApi.SELF_NAME) {
+        if (await readMarker(compose.workdir)) {
+          throw new Error(
+            'The project that runs kissd cannot use .infisical. Remove the file from that project.',
+          );
+        }
         res.write('Updating kissd itself.\n');
         res.write(
           'Handing the compose run to the host so it survives this container being replaced.\n',
@@ -206,9 +218,11 @@ app.post('/api/containers/:id/update', auth.requireAuth, async (req, res) => {
         return res.end();
       }
 
-      const code = await withMaintenance(() =>
-        dockerApi.update(compose, (chunk) => res.write(chunk)),
-      );
+      const code = await withMaintenance(async () => {
+        // Fail closed: without the values of a marked project, run no compose.
+        const secrets = await secretsFor(compose.workdir);
+        return dockerApi.update(compose, (chunk) => res.write(chunk), secrets);
+      });
       res.write(code === 0 ? '\nUpdate complete.\n' : `\nUpdate failed (exit ${code}).\n`);
       return res.end();
     } finally {
@@ -440,6 +454,22 @@ app.post('/api/settings/registries/test', auth.requireAuth, async (req, res) => 
     res.json({ results: await Promise.all(list.map((r) => registry.test(r))) });
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// Logs in to Infisical and counts the keys in the root folder. The browser
+// gets the count only: no key names and no values. A blank client secret
+// uses the stored one, but only for the stored domain.
+app.post('/api/settings/infisical/test', auth.requireAuth, async (req, res) => {
+  try {
+    const stored = settingsStore.load().infisical;
+    const draft = req.body?.infisical || {};
+    const merged = validateInfisical({ ...stored, ...draft, clientSecret: draft.clientSecret === '__CLEAR__' ? '' : draft.clientSecret || '' });
+    if (!merged.clientSecret && merged.domain === stored.domain) merged.clientSecret = stored.clientSecret;
+    const { count } = await testInfisical(merged);
+    res.json({ ok: true, count });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof InfisicalError ? err.message : 'Infisical test failed' });
   }
 });
 

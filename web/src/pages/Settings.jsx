@@ -37,6 +37,7 @@ export default function Settings() {
   const ntfy = s.ntfy;
   const alerts = s.alerts;
   const registries = s.registries || [];
+  const infisical = s.infisical || {};
 
   const patch = (section, changes) => setS({ ...s, [section]: { ...s[section], ...changes } });
   const patchNested = (section, key, changes) =>
@@ -61,6 +62,10 @@ export default function Settings() {
     delete out.ntfy.passwordHint;
     out.registries = (out.registries || []).map(({ server, username, password }) =>
       ({ server, username, password }));
+    if (out.infisical) {
+      delete out.infisical.clientSecretSet;
+      delete out.infisical.clientSecretHint;
+    }
     return out;
   }
 
@@ -105,7 +110,22 @@ export default function Settings() {
     }
   }
 
+  async function testInfisical() {
+    setBusy(true);
+    setStatus(null);
+    try {
+      const { count } = await api.testInfisical(buildPatch().infisical);
+      setStatus({ type: 'ok', text: `Infisical login works. The root folder has ${count} key(s).` });
+    } catch (err) {
+      setStatus({ type: 'err', text: `Infisical test failed: ${err.message}` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const configured = ntfy.url && ntfy.topic;
+  const infisicalTestable = infisical.domain && infisical.projectId && infisical.clientId
+    && ((infisical.clientSecret && infisical.clientSecret !== '__CLEAR__') || infisical.clientSecretSet);
   const testable = registries.some((r) => r.server && r.username && (r.password || r.passwordSet));
 
   return (
@@ -382,6 +402,68 @@ export default function Settings() {
         <p className="hint" style={{ marginTop: 14 }}>
           Passwords are stored server-side in a 0600 file on the data volume and never sent back to
           the browser. Save changes to apply them; a removed registry loses its credential too.
+        </p>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <h3>Secrets (Infisical)</h3>
+        <p className="hint" style={{ marginTop: -4, marginBottom: 14 }}>
+          A compose project with a <code>.infisical</code> file next to its compose file gets its
+          secrets from Infisical. On each compose run, kissd logs in with this machine identity,
+          reads the folder of the project and gives the values to <code>docker compose</code> as
+          environment variables. If kissd cannot read them, it runs no compose command.
+          Projects without the file are not changed.
+        </p>
+        <div className="grid cols-2">
+          <div className="field">
+            <label>Domain</label>
+            <input type="text" placeholder="https://secrets.example.com" value={infisical.domain || ''}
+                   onChange={(e) => patch('infisical', { domain: e.target.value })} />
+            <div className="hint">https:// and the host only. A new domain needs the client secret again.</div>
+          </div>
+          <div className="field">
+            <label>Project ID</label>
+            <input type="text" value={infisical.projectId || ''}
+                   onChange={(e) => patch('infisical', { projectId: e.target.value })} />
+          </div>
+          <div className="field">
+            <label>Environment</label>
+            <input type="text" placeholder="prod" value={infisical.environment || ''}
+                   onChange={(e) => patch('infisical', { environment: e.target.value })} />
+            <div className="hint">A project can use another one with INFISICAL_ENV in its .infisical file.</div>
+          </div>
+          <div className="field">
+            <label>Client ID</label>
+            <input type="text" value={infisical.clientId || ''}
+                   onChange={(e) => patch('infisical', { clientId: e.target.value })} />
+            <div className="hint">Universal Auth of a read-only machine identity.</div>
+          </div>
+          <div className="field">
+            <label>Client secret</label>
+            <input type="password" value={infisical.clientSecret === '__CLEAR__' ? '' : infisical.clientSecret || ''}
+                   placeholder={infisical.clientSecretSet ? `saved (${infisical.clientSecretHint})` : ''}
+                   onChange={(e) => patch('infisical', { clientSecret: e.target.value })} />
+            <div className="hint">
+              {infisical.clientSecretSet
+                ? 'A secret is saved. Leave blank to keep it, type to replace it.'
+                : 'Stored server-side only; never sent back to the browser.'}
+              {infisical.clientSecretSet && (
+                <> · <a href="#clear" onClick={(e) => { e.preventDefault(); patch('infisical', { clientSecret: '__CLEAR__' }); }}>Clear</a></>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="btn-row" style={{ alignItems: 'center' }}>
+          <button className="btn" onClick={testInfisical} disabled={busy || !infisicalTestable}>
+            {busy ? 'Checking…' : 'Test connection'}
+          </button>
+          {!infisicalTestable && (
+            <span className="dim" style={{ fontSize: 12 }}>Needs a domain, project ID, client ID and client secret.</span>
+          )}
+        </div>
+        <p className="hint" style={{ marginTop: 14 }}>
+          The test logs in and counts the keys in the root folder. It shows no names and no values.
+          kissd keeps the values in memory for one run and masks them in the output.
         </p>
       </div>
 
