@@ -14,7 +14,6 @@ import {
   SELF_NAME,
 } from './docker.js';
 import * as registry from './registry.js';
-import { wrapCompose } from './compose-command.js';
 import {
   readPolicy,
   policySummary,
@@ -104,16 +103,10 @@ export async function read(filePath) {
   };
 }
 
-export function runCompose(args, cwd) {
+function runCompose(args, cwd) {
   return new Promise((resolve) => {
     let out = '';
-    let run;
-    try {
-      run = wrapCompose(['docker', ...args], { cwd, env: registry.env() });
-    } catch (err) {
-      return resolve({ code: 1, out: err.message });
-    }
-    const child = spawn(run.argv[0], run.argv.slice(1), run.options);
+    const child = spawn('docker', args, { cwd, env: registry.env() });
     child.stdout.on('data', (d) => {
       out += d.toString();
     });
@@ -194,20 +187,16 @@ async function findProject(projectName) {
 
 // Runs compose steps in order, streaming their combined output, and stops at
 // the first one that fails. Resolves with the final exit code.
-export function streamSteps(project, steps, onData) {
+function streamSteps(project, steps, onData) {
   return new Promise((resolve) => {
     const runStep = (idx) => {
       if (idx >= steps.length) return resolve(0);
       const args = steps[idx];
       onData(`$ docker ${args.join(' ')}\n\n`);
-      let run;
-      try {
-        run = wrapCompose(['docker', ...args], { cwd: project.workdir, env: registry.env() });
-      } catch (err) {
-        onData(`${err.message}\n`);
-        return resolve(1);
-      }
-      const child = spawn(run.argv[0], run.argv.slice(1), run.options);
+      const child = spawn('docker', args, {
+        cwd: project.workdir,
+        env: registry.env(),
+      });
       child.stdout.on('data', (d) => onData(d.toString()));
       child.stderr.on('data', (d) => onData(d.toString()));
       child.on('error', (err) => {
@@ -233,20 +222,6 @@ export async function apply(projectName, onData) {
   });
 }
 
-// The command runner for guarded updates. Compose commands go through
-// KISSD_COMPOSE_WRAPPER when it is set; other commands (pull, inspect, the
-// policy's own checks) run unchanged.
-export function guardedRun(project, runner = runCommand) {
-  return (argv, options = {}) => {
-    const wrapped = wrapCompose(argv, {
-      ...options,
-      cwd: options.cwd ?? project.workdir,
-      env: registry.env(),
-    });
-    return runner(wrapped.argv, wrapped.options);
-  };
-}
-
 // Returned instead of an exit code when the run was handed to the host. There
 // is no status to wait for, so the caller must not claim the update finished.
 export const DETACHED = 'detached';
@@ -257,7 +232,12 @@ export async function update(projectName, onData) {
   const project = await findProject(projectName);
   const policy = await readPolicy(project);
   if (policy) {
-    const run = guardedRun(project);
+    const run = (argv, options = {}) =>
+      runCommand(argv, {
+        ...options,
+        cwd: options.cwd ?? project.workdir,
+        env: registry.env(),
+      });
     const updater = createGuardedUpdater({
       run,
       inspect: async (service, p) => {

@@ -199,7 +199,6 @@ kissd joins an external network named `proxy-tier` by default. Change that in
 | `KISSD_TAG` | Which `cyrilknops/kissd` tag to run. `latest` by default; `sha-<commit>` to pin, or a tag you built yourself. |
 | `REPO_DIR` | Where your compose files live. Bind-mounted at the *same* path inside the container so `docker compose` resolves relative binds correctly. |
 | `NTFY_URL` / `NTFY_TOPIC` / `NTFY_TOKEN` | Optional first-run seed for notifications. |
-| `KISSD_COMPOSE_WRAPPER` | Optional. Absolute path of a command **on the host** that every `docker compose` run goes through, for secrets managers. Empty by default. See [Secrets managers](#-secrets-managers-infisical-doppler-). |
 
 Everything else — metrics retention, ntfy server, auth mode, registry logins, alert toggles,
 thresholds, cooldown, hysteresis, update muting — lives in **Settings** and is stored in
@@ -208,41 +207,6 @@ thresholds, cooldown, hysteresis, update muting — lives in **Settings** and is
 🔐 ntfy and registry credentials never travel back to the browser. The UI shows
 *set / not set* plus a four-character hint, and only overwrites a secret when
 you type a new one.
-
-### 🔐 Secrets managers (Infisical, Doppler, …)
-
-Some hosts keep no `.env` file next to the compose file. They inject the
-secrets at deploy time instead, for example with
-`infisical run -- docker compose up -d`. A plain `docker compose up` from the
-panel then recreates the containers with **empty** variables.
-
-Set `KISSD_COMPOSE_WRAPPER` to a command on the host. kissd then runs every
-compose command (Update, Save & apply, Restart all, guarded updates and its own
-self-update) as:
-
-```bash
-<wrapper> --workdir <project dir> -- docker compose <args...>
-```
-
-The contract for the wrapper:
-
-| Rule | Detail |
-|---|---|
-| Runs on the host | kissd starts it with `nsenter` in the namespaces of PID 1, in the same working directory as a plain run. Its credentials never enter the kissd container. |
-| `--workdir` | The project directory from the compose labels. Use it to find the secrets for that project. |
-| After `--` | Run the command as given, with the secrets added to the environment. Keep `DOCKER_CONFIG`, so the registry logins from **Settings** still work. |
-| Output and exit code | Pass them through. If the wrapper cannot get the secrets, exit non-zero and do not run the command. The panel shows its error output. |
-
-Example wrapper call that kissd makes:
-
-```bash
-/usr/local/bin/compose-with-secrets --workdir /srv/docker/shop -- docker compose -p shop pull
-```
-
-> ⚠️ The wrapper runs as root on the host. kissd reads the path only from the
-> environment (`.env` / compose file), never from Settings or the API. An
-> unsafe value (not absolute, spaces or shell characters) is refused at start
-> and every compose action fails with a clear message until it is fixed.
 
 ### 📈 Metrics history
 
