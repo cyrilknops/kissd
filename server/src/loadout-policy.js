@@ -1,6 +1,14 @@
 // Optional Loadout recipe. Latest tracking is a one-time owner opt-in.
-import { configurationHash } from './guarded-updates.js';
-export function buildLoadoutPolicy({ prefix, origin, revision, config, ciRun, latest = false }) {
+import { configurationHash, HASH_VERSION } from './guarded-updates.js';
+export function buildLoadoutPolicy({
+  prefix,
+  origin,
+  revision,
+  config,
+  ciRun,
+  latest = false,
+  secrets = {},
+}) {
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(prefix) || !/^[a-f0-9]{40}$/.test(revision))
     throw Error('Invalid project or revision');
   const url = new URL(origin);
@@ -38,7 +46,8 @@ export function buildLoadoutPolicy({ prefix, origin, revision, config, ciRun, la
           ),
         }
       : {}),
-    configurationHash: configurationHash(config, services),
+    hashVersion: HASH_VERSION,
+    configurationHash: configurationHash(config, services, { version: HASH_VERSION, secrets }),
     preflight: [
       {
         name: 'No running or paused games',

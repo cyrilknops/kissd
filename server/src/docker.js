@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { selfMaintenanceFile } from './guarded-updates.js';
 import * as registry from './registry.js';
+import { maskStream } from './infisical.js';
 
 export const docker = new Docker({ socketPath: '/var/run/docker.sock' });
 
@@ -300,25 +301,30 @@ function composeArgs(info, sub, extra = []) {
 
 // Streams combined stdout/stderr of `docker compose pull` then `up -d`.
 // onData receives plain text chunks; resolves with the final exit code.
-export function update(info, onData) {
+// `secrets` comes from infisical.projectSecrets(): extra environment for compose
+// and a mask for the output. A project without a marker passes nothing.
+export function update(info, onData, secrets = { env: {}, mask: String }) {
   return new Promise((resolve) => {
     const steps = [
       composeArgs(info, 'pull', [info.service]),
       composeArgs(info, 'up', ['-d', info.service]),
     ];
+    const out = maskStream(onData, secrets.mask);
 
     const runStep = (idx) => {
       if (idx >= steps.length) return resolve(0);
       const args = steps[idx];
       onData(`\n$ docker ${args.join(' ')}\n`);
-      const child = spawn('docker', args, { cwd: info.workdir, env: registry.env() });
-      child.stdout.on('data', (d) => onData(d.toString()));
-      child.stderr.on('data', (d) => onData(d.toString()));
+      const child = spawn('docker', args, { cwd: info.workdir, env: registry.env(secrets.env) });
+      child.stdout.on('data', (d) => out.write(d.toString()));
+      child.stderr.on('data', (d) => out.write(d.toString()));
       child.on('error', (err) => {
-        onData(`\nfailed to run docker: ${err.message}\n`);
+        out.flush();
+        onData(`\nfailed to run docker: ${secrets.mask(err.message)}\n`);
         resolve(1);
       });
       child.on('close', (code) => {
+        out.flush();
         if (code !== 0) {
           onData(`\nexited with code ${code}\n`);
           return resolve(code ?? 1);

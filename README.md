@@ -275,6 +275,61 @@ self-update that runs in the host's namespaces. **Test logins** verifies each
 one against the real registry before you rely on it, and removing a registry
 removes its credential rather than orphaning it.
 
+### 🗝️ Secrets from Infisical
+
+kissd can read the secrets of a compose project from
+[Infisical](https://infisical.com) on each compose run. Then the secrets do not
+have to be in a `.env` file on the host.
+
+1. In Infisical, make a machine identity with Universal Auth. Give it read
+   access to the project. Read-only is sufficient.
+2. In kissd, open **Settings › Secrets (Infisical)**. Fill in the domain, the
+   project ID, the environment, the client ID and the client secret.
+3. Click **Test connection**. The test logs in and shows the number of keys in
+   the root folder. It shows no key names and no values.
+4. Put a `.infisical` file next to the compose file of each project that must
+   use Infisical. Commit it with the project.
+
+The `.infisical` file holds only `KEY=VALUE` lines. Lines that start with `#`
+are comments. An empty file is valid.
+
+| Key              | Default                          | Meaning                              |
+| ---------------- | -------------------------------- | ------------------------------------ |
+| `INFISICAL_PATH` | `/<name of the project folder>`  | The Infisical folder of the project  |
+| `INFISICAL_ENV`  | The environment in Settings      | Another environment for this project |
+
+```sh
+# shop/.infisical
+INFISICAL_PATH=/shop
+```
+
+The compose file reads the values with `${VAR}`. kissd gives them to
+`docker compose` as environment variables. A value from Infisical overrides the
+same key in `.env`. This is the normal compose rule.
+
+How kissd uses the values:
+
+- kissd reads them for Update, Update all, Save & apply, Restart all, the
+  single-container Update and guarded updates. Guarded health checks do not get
+  them.
+- kissd reads them again for each run. It keeps them in memory only and writes
+  no value to disk or to the log.
+- kissd replaces each value of 6 characters or more with `••••` in the output
+  that it shows.
+- **Fail closed:** when a project has a `.infisical` file and kissd cannot get
+  its values, kissd runs no compose command and shows the error. The running
+  containers stay as they are.
+- A project without a `.infisical` file runs as before.
+- The project that runs kissd cannot use a `.infisical` file. Its self-update
+  runs on the host without the values.
+- The client secret is stored in `data/settings.json` (mode 0600). The browser
+  gets only "set" and the last 4 characters. When you change the domain, give
+  the client secret again: kissd does not send a stored secret to a new domain.
+
+The Compose page shows an **Infisical** label on each project with the file, a
+warning when its `.env` still exists, and an error label when the file is not
+valid.
+
 ## 🔔 Alerts
 
 Threshold alerts use **hysteresis and a cooldown**, so a disk hovering at 85%
@@ -333,6 +388,14 @@ explicit approval behavior. The publishing pipeline must keep `latest` compatibl
 with the existing database; schema-breaking releases need separate handling.
 Other projects retain their normal controls, with failed image pulls stopping the update. See the
 [setup, approval and recovery guide](docs/guarded-updates.md).
+
+You can approve in the UI too: **Settings → Guarded projects**. When a guarded update
+stops because the configuration changed, review the masked diff there and click
+**Accept configuration**. Loadout projects also get **Approve release** and **Create
+policy**, with the same checks as the CLI helper. Each approval asks for the admin
+password again, keeps the previous policy and sends an ntfy message. The diff never
+shows environment values or secret values. With hash version 2, a key rotation in
+Infisical needs no new approval.
 
 ## 🔁 Restart all
 

@@ -195,6 +195,7 @@ td.dim, .dim { color: var(--muted); }
 .pill.restarting, .pill.paused, .pill.created { color: var(--amber); background: rgba(245, 166, 35, .12); }
 .pill.unhealthy { color: var(--red); background: rgba(239, 71, 87, .12); }
 .pill.healthy { color: var(--green); background: rgba(46, 204, 113, .12); }
+.compose-secrets { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0 6px; }
 
 /* --- buttons -------------------------------------------------------------- */
 

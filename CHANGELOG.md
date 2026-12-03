@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-03
+
+- Approve guarded projects in Settings → Guarded projects. Each guarded project gets "Accept configuration", which changes only the configuration hash. Loadout projects also get "Approve release" and "Create policy", with the same checks as the CLI helper. The helper now calls the same server function. Each approval needs the admin password again, keeps the previous policy and sends an ntfy message. A masked diff shows what changed since the last approval, without environment or secret values. New approvals use hash version 2, which counts the Infisical key names, not their values, so a key rotation needs no new approval. Existing policies keep the old hash until you approve them again. A stopped update links to the new section.
+
+- Read compose secrets from Infisical. Add a "Secrets (Infisical)" section to Settings with a machine identity and a connection test. A project opts in with a `.infisical` file next to its compose file. kissd reads the values for each compose run, gives them to `docker compose` as environment variables, and masks them in the output. When kissd cannot read the values, it runs no compose command. The client secret is stored server-side only, and a domain change drops it. The Compose page shows the Infisical folder, a leftover `.env` and an invalid marker.
+
 ## 2026-11-03
 
 - Fix false guarded-update backup failures for larger PostgreSQL dumps: drain archive input after `pg_restore --list` finishes, preserve its failure status, and keep all service changes gated on successful verification. Name the failing backup step without exposing database stderr. Add regressions for early successful exit and invalid archives.

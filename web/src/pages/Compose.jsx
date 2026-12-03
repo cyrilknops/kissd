@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api, bytes } from '../api';
 import StreamModal from '../components/StreamModal';
+
+// A guarded update that stops on a configuration change says where to accept it.
+const GUARDED_LINK = {
+  match: 'Settings → Guarded projects',
+  to: '/settings#guarded-projects',
+  label: 'Open Settings → Guarded projects',
+};
 import ConfirmRestart from '../components/ConfirmRestart';
 import ProjectUpdateControls from '../components/ProjectUpdateControls';
 
@@ -202,6 +209,32 @@ export default function Compose() {
                 </div>
               </div>
               <div className="dim mono compose-services">{p.services.join(', ')}</div>
+              {p.infisical && (
+                <div className="compose-secrets">
+                  <span
+                    className="pill healthy"
+                    title="kissd reads the secrets for this project from Infisical on each compose run."
+                  >
+                    Infisical {p.infisical.path}
+                    {p.infisical.env ? ` (${p.infisical.env})` : ''}
+                  </span>
+                  {p.infisical.envFilePresent && (
+                    <span
+                      className="pill restarting"
+                      title="Infisical values override .env. Remove .env when the project works."
+                    >
+                      .env still present
+                    </span>
+                  )}
+                </div>
+              )}
+              {p.infisicalError && (
+                <div className="compose-secrets">
+                  <span className="pill unhealthy" title={p.infisicalError}>
+                    Invalid .infisical
+                  </span>
+                </div>
+              )}
               {p.files.map((f) => (
                 <button
                   key={f}
@@ -299,6 +332,7 @@ export default function Compose() {
           url="/api/compose/update"
           body={{ project: updating }}
           onClose={() => setUpdating(null)}
+          link={GUARDED_LINK}
         />
       )}
 

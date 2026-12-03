@@ -48,12 +48,47 @@ const canonical = (value) =>
         )
       : value;
 const hash = (value) => createHash('sha256').update(value).digest('hex');
-export function configurationHash(config, services) {
-  const value = structuredClone(config);
+// Hash version 2 replaces each Infisical value with <infisical:KEY> before it
+// hashes. A key rotation then keeps the hash, but a new or removed key does not.
+// Version 1 (no hashVersion in the policy) hashes the values, as before.
+export const HASH_VERSION = 2;
+export function withSecretPlaceholders(value, secrets = {}) {
+  const pairs = Object.entries(secrets || {})
+    .filter(([, v]) => typeof v === 'string' && v.length > 0)
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  if (!pairs.length) return value;
+  const replace = (text) => {
+    // Split on the longest values first, so a value that holds a shorter one
+    // becomes one placeholder.
+    let parts = [text];
+    for (const [key, secret] of pairs)
+      parts = parts.flatMap((part) =>
+        typeof part === 'string' && part.includes(secret)
+          ? part.split(secret).flatMap((x, i) => (i ? [{ key }, x] : [x]))
+          : [part],
+      );
+    return parts.map((part) => (typeof part === 'string' ? part : `<infisical:${part.key}>`)).join('');
+  };
+  const walk = (v) =>
+    typeof v === 'string'
+      ? replace(v)
+      : Array.isArray(v)
+        ? v.map(walk)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]))
+          : v;
+  return walk(value);
+}
+export function configurationHash(config, services, { version = 1, secrets } = {}) {
+  let value = structuredClone(config);
   for (const service of services)
     if (value.services?.[service]) delete value.services[service].image;
+  if (version === HASH_VERSION) value = withSecretPlaceholders(value, secrets);
+  else if (version !== 1) throw Error('Unknown configuration hash version');
   return hash(JSON.stringify(canonical(value)));
 }
+export const DRIFT_MESSAGE =
+  'Deployment configuration differs from the approved policy. Review and accept the change in Settings → Guarded projects.';
 function argv(value) {
   return (
     Array.isArray(value) &&
@@ -110,6 +145,7 @@ export async function readPolicy(project) {
     !sha.test(p.approvedRevision) ||
     (p.imageTags !== undefined && !validTracking(p)) ||
     !/^[a-f0-9]{64}$/.test(p.configurationHash) ||
+    (p.hashVersion !== undefined && p.hashVersion !== HASH_VERSION) ||
     p.backwardCompatible !== true ||
     !Array.isArray(p.preflight) ||
     !p.preflight.length ||
@@ -202,7 +238,7 @@ export async function runCommand(
     clearTimeout(timer);
   }
 }
-async function privateDir(dir) {
+export async function privateDir(dir) {
   try {
     await fs.mkdir(dir, { mode: 0o700 });
   } catch (e) {
@@ -225,7 +261,7 @@ async function privateDir(dir) {
       throw Error('Private backup ignore rules require owner review');
   }
 }
-async function atomic(file, content, mode = 0o600) {
+export async function atomic(file, content, mode = 0o600) {
   const temp = file + '.' + randomUUID() + '.tmp';
   await fs.writeFile(temp, content, { mode, flag: 'wx' });
   try {
@@ -294,6 +330,8 @@ function pinnedCompose(source, refs) {
 }
 export function createGuardedUpdater({
   run = runCommand,
+  // The Infisical values of the project, only for hash version 2.
+  secrets = {},
   inspect,
   sleep = delay,
   statfs = fs.statfs,
@@ -351,8 +389,11 @@ export function createGuardedUpdater({
       (await run(compose(project, 'config', ['--format', 'json']), { cwd: project.workdir }))
         .stdout,
     );
-    if (configurationHash(cfg, policy.services) !== policy.configurationHash)
-      throw Error('Deployment configuration differs from the approved policy');
+    if (
+      configurationHash(cfg, policy.services, { version: policy.hashVersion ?? 1, secrets }) !==
+      policy.configurationHash
+    )
+      throw Error(DRIFT_MESSAGE);
     const latest = policy.imageTags ? await resolveLatest(policy, cfg, run, emit) : null;
     const old = {},
       desired = {},
