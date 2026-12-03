@@ -389,6 +389,14 @@ with the existing database; schema-breaking releases need separate handling.
 Other projects retain their normal controls, with failed image pulls stopping the update. See the
 [setup, approval and recovery guide](docs/guarded-updates.md).
 
+You can approve in the UI too: **Settings → Guarded projects**. When a guarded update
+stops because the configuration changed, review the masked diff there and click
+**Accept configuration**. Loadout projects also get **Approve release** and **Create
+policy**, with the same checks as the CLI helper. Each approval asks for the admin
+password again, keeps the previous policy and sends an ntfy message. The diff never
+shows environment values or secret values. With hash version 2, a key rotation in
+Infisical needs no new approval.
+
 ## 🔁 Restart all
 
 The container cards have had a **Restart** button all along; **Restart all** is

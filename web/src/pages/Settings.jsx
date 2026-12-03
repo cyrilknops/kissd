@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { api } from '../api';
+import GuardedProjects from '../components/GuardedProjects';
 
 function Num({ label, value, onChange, min, max, suffix, hint }) {
   const id = useId();
@@ -466,6 +467,8 @@ export default function Settings() {
           kissd keeps the values in memory for one run and masks them in the output.
         </p>
       </div>
+
+      <GuardedProjects />
 
       <div className="card" style={{ marginTop: 16 }}>
         <h3>Recent alerts</h3>

@@ -52,6 +52,11 @@ export const api = {
   testNtfy: (ntfy) => req('POST', '/api/settings/ntfy/test', { ntfy }),
   testRegistries: (registries) => req('POST', '/api/settings/registries/test', { registries }),
   testInfisical: (infisical) => req('POST', '/api/settings/infisical/test', { infisical }),
+
+  guarded: () => req('GET', '/api/guarded'),
+  guardedDiff: (project) => req('GET', `/api/guarded/${encodeURIComponent(project)}/diff`),
+  acceptGuarded: (project) => req('POST', `/api/guarded/${encodeURIComponent(project)}/accept`),
+  approveGuarded: (project, form) => req('POST', `/api/guarded/${encodeURIComponent(project)}/approve`, form),
   // Returns { log, muted }: what was sent, and which scopes are muted right now.
   alerts: () => req('GET', '/api/alerts'),
 };

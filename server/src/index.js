@@ -25,8 +25,9 @@ import * as mute from './mute.js';
 import * as metrics from './metrics.js';
 import { registerMetricsRoutes } from './metrics-routes.js';
 import { registerDeploymentGuards } from './deployment-guards.js';
+import { registerGuardedRoutes } from './guarded-routes.js';
 import { policySummary, withMaintenance } from './guarded-updates.js';
-import { send as ntfySend } from './ntfy.js';
+import { send as ntfySend, isConfigured as ntfyConfigured } from './ntfy.js';
 import { handleTerminal, handleLogs } from './terminal.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -388,6 +389,27 @@ app.get('/api/compose/backup', auth.requireAuth, async (req, res) => {
   } catch (err) {
     res.status(404).json({ error: 'Backup not found' });
   }
+});
+
+// --- guarded projects (Settings) --------------------------------------------
+
+registerGuardedRoutes(app, {
+  requireAuth: auth.requireAuth,
+  requireElevated: auth.requireElevated,
+  overview: () => compose.guardedOverview(),
+  diff: (name) => compose.guardedDiff(name),
+  accept: (name) => compose.acceptGuardedConfiguration(name),
+  approve: (name, input) => compose.approveGuardedRelease(name, input),
+  notify: async (result, line) => {
+    const settings = settingsStore.load();
+    if (!ntfyConfigured(settings)) return;
+    await ntfySend(settings, {
+      title: `Guarded approval: ${result.project}`,
+      message: line,
+      priority: 'default',
+      tags: ['lock'],
+    });
+  },
 });
 
 // --- claude code (installed on demand into the data volume) ----------------

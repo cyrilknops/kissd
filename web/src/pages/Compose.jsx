@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api, bytes } from '../api';
 import StreamModal from '../components/StreamModal';
+
+// A guarded update that stops on a configuration change says where to accept it.
+const GUARDED_LINK = {
+  match: 'Settings → Guarded projects',
+  to: '/settings#guarded-projects',
+  label: 'Open Settings → Guarded projects',
+};
 import ConfirmRestart from '../components/ConfirmRestart';
 import ProjectUpdateControls from '../components/ProjectUpdateControls';
 
@@ -325,6 +332,7 @@ export default function Compose() {
           url="/api/compose/update"
           body={{ project: updating }}
           onClose={() => setUpdating(null)}
+          link={GUARDED_LINK}
         />
       )}
 

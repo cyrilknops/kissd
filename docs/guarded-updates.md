@@ -55,6 +55,66 @@ review and approval. The helper does not print resolved configuration or credent
 Private registries must be configured in kissd's Settings for images not already
 available locally.
 
+## Approval in Settings
+
+You can also approve in the kissd UI: **Settings → Guarded projects**. The approval
+is a separate step. An update never approves itself. The UI and the CLI helper call
+the same server function, so they do the same checks and write the same policy.
+
+| Status                | Meaning                                              | Actions                                              |
+| --------------------- | ---------------------------------------------------- | ---------------------------------------------------- |
+| Approved              | The configuration matches the policy.                | Review changes. Loadout: Approve release.            |
+| Configuration changed | The hash differs. A guarded update stops.            | Review changes, Accept configuration. Loadout: Approve release. |
+| Not guarded (Loadout) | Loadout services, but no `kissd-update.json`.        | Create policy.                                       |
+| Policy invalid        | The policy file cannot be read or is not valid.      | None. Fix the file on the host.                      |
+| Busy                  | An update runs or a recovery is pending.             | None.                                                |
+| Cannot check          | kissd cannot read the configuration (for example, Infisical does not answer). | None. |
+
+A Loadout project has one compose file and the services `<name>-api`,
+`<name>-api-replica`, `<name>-web` and `<name>-postgres`. The project that runs
+kissd is never listed.
+
+- **Accept configuration** works for each guarded project. It changes only
+  `configurationHash` and `hashVersion`. The images, revision, CI run, services,
+  database and checks stay the same.
+- **Approve release** and **Create policy** are for Loadout projects only. The form
+  asks for the revision, the public origin, the CI run URL, the check box "I checked
+  this CI run and the database compatibility", and latest tracking. kissd checks the
+  URL format, the pinned digests and the revision label of each image. It does not
+  check GitHub. The CI check is your statement, as with the helper.
+- Each approval asks for the admin password again (elevated session). kissd refuses
+  it while an update runs, a recovery is pending or kissd maintenance is active. It
+  uses the same `update.lock` as an update.
+- kissd copies the previous policy to `.kissd/previous-policy-<id>.json`, writes the
+  new policy, and validates it. If the new policy is not valid, the previous one
+  comes back.
+- kissd writes one log line and sends an ntfy message (when ntfy is set up): the
+  project, the type (configuration or release) and the short revision. No values.
+
+### Hash version 2
+
+A policy with `"hashVersion": 2` hashes the configuration after kissd replaces each
+Infisical value with `<infisical:KEY>`. A key rotation in Infisical then keeps the
+hash. A new or removed key, a value from `.env` or from the compose file, and every
+other setting still change it. Each new approval writes version 2. A policy without
+`hashVersion` keeps the old hash (values count) until you approve it again, so a
+kissd upgrade does not stop the guarded updates that you have now.
+
+### Masked diff
+
+At each approval kissd stores `.kissd/approved-config.json` (mode 600). Before it
+writes the file, it replaces each value under `services.<name>.environment` and each
+string that holds a value from Infisical or from the project `.env` with an
+8-character HMAC fingerprint. The HMAC key is random and stays in the data volume as
+`approval-fingerprint.key` (mode 600). Without the key, a fingerprint of a short
+password cannot be guessed.
+
+**Review changes** compares this snapshot with the current configuration. It shows
+paths and the kind of change (`added`, `removed`, `changed`, `value changed`). It
+shows a value only for a change outside `environment` that is not masked, for
+example a port. A policy from before this feature has no snapshot, so its first
+approval shows no diff.
+
 The Loadout recipe requires:
 
 - No running or paused games before mutation.

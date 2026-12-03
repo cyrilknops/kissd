@@ -32,6 +32,12 @@ import {
   runCommand,
   withMaintenance,
 } from './guarded-updates.js';
+import {
+  acceptConfiguration,
+  approveLoadout,
+  projectStatus,
+  configurationDiff,
+} from './guarded-approval.js';
 
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const BACKUP_DIR = path.join(DATA_DIR, 'compose-backups');
@@ -283,22 +289,73 @@ export async function apply(projectName, onData) {
 // is no status to wait for, so the caller must not claim the update finished.
 export const DETACHED = 'detached';
 
+// The run function and the Infisical values for the guarded work of one
+// project. Only `docker compose` commands get the values.
+export async function guardedRunner(project) {
+  const secrets = await secretsFor(project.workdir);
+  const run = (argv, options = {}) =>
+    runCommand(argv, {
+      ...options,
+      cwd: options.cwd ?? project.workdir,
+      env: registry.env(isComposeCommand(argv) ? secrets.env : undefined),
+    });
+  return { run, secrets: secrets.env, mask: secrets.mask };
+}
+
+// --- guarded approval (Settings page) ---------------------------------------
+
+export async function guardedOverview() {
+  const list = await projects();
+  const rows = await Promise.all(
+    list.filter((p) => !p.hasSelf).map((p) => projectStatus(p, guardedRunner)),
+  );
+  return rows.filter(Boolean);
+}
+
+async function guardedProject(projectName) {
+  const project = await findProject(projectName);
+  if (project.hasSelf) throw new Error('The project that runs kissd cannot be a guarded project');
+  return project;
+}
+
+// Errors can hold compose output. Mask the Infisical values in them.
+async function withGuardedContext(projectName, work) {
+  const project = await guardedProject(projectName);
+  const context = await guardedRunner(project);
+  try {
+    return await work(project, context);
+  } catch (err) {
+    throw new Error(context.mask(err.message));
+  }
+}
+
+export function guardedDiff(projectName) {
+  return withGuardedContext(projectName, (project, context) => configurationDiff(project, context));
+}
+
+export function acceptGuardedConfiguration(projectName) {
+  return withGuardedContext(projectName, (project, context) =>
+    acceptConfiguration(project, context),
+  );
+}
+
+export function approveGuardedRelease(projectName, input) {
+  return withGuardedContext(projectName, (project, context) =>
+    approveLoadout(project, input, context),
+  );
+}
+
 // Pulls every image in the project, then recreates the services whose image
 // actually changed. Pull failures stop before any service is recreated.
 export async function update(projectName, onData) {
   const project = await findProject(projectName);
   const policy = await readPolicy(project);
   if (policy) {
-    const secrets = await secretsFor(project.workdir);
-    const run = (argv, options = {}) =>
-      runCommand(argv, {
-        ...options,
-        cwd: options.cwd ?? project.workdir,
-        // Only compose commands get the values; policy checks do not.
-        env: registry.env(isComposeCommand(argv) ? secrets.env : undefined),
-      });
+    // Only compose commands get the values; policy checks do not.
+    const { run, secrets, mask } = await guardedRunner(project);
     const updater = createGuardedUpdater({
       run,
+      secrets,
       inspect: async (service, p) => {
         const ids = (
           await run(['docker', ...composeArgs(p, 'ps', ['--all', '-q', service])])
@@ -310,7 +367,7 @@ export async function update(projectName, onData) {
         return docker.getContainer(ids[0]).inspect();
       },
     });
-    return updater.update(project, policy, (line) => onData(secrets.mask(line)));
+    return updater.update(project, policy, (line) => onData(mask(line)));
   }
   return withMaintenance(async () => {
     await assertIdle(project);
