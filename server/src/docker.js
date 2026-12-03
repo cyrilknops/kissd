@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { selfMaintenanceFile } from './guarded-updates.js';
 import * as registry from './registry.js';
+import { composeWrapper, wrapCompose } from './compose-command.js';
 
 export const docker = new Docker({ socketPath: '/var/run/docker.sock' });
 
@@ -311,7 +312,14 @@ export function update(info, onData) {
       if (idx >= steps.length) return resolve(0);
       const args = steps[idx];
       onData(`\n$ docker ${args.join(' ')}\n`);
-      const child = spawn('docker', args, { cwd: info.workdir, env: registry.env() });
+      let run;
+      try {
+        run = wrapCompose(['docker', ...args], { cwd: info.workdir, env: registry.env() });
+      } catch (err) {
+        onData(`\n${err.message}\n`);
+        return resolve(1);
+      }
+      const child = spawn(run.argv[0], run.argv.slice(1), run.options);
       child.stdout.on('data', (d) => onData(d.toString()));
       child.stderr.on('data', (d) => onData(d.toString()));
       child.on('error', (err) => {
@@ -357,7 +365,10 @@ async function selfDataHostPath() {
 // value arrives as a positional parameter, which the shell never re-parses —
 // a project name or path containing $(…), a backtick or a quote is inert.
 // Both take the same parameters ($1 docker config dir, $2 working dir,
-// $3 service or empty, then the -p/-f flags) so one spawn serves either.
+// $3 service or empty, $4 maintenance marker, $5 KISSD_COMPOSE_WRAPPER or
+// empty, then the -p/-f flags) so one spawn serves either. With a wrapper,
+// each compose call becomes `<wrapper> --workdir <dir> -- docker compose …`;
+// the wrapper keeps DOCKER_CONFIG from the environment.
 //
 // --ignore-buildable is what keeps this working for a kissd that builds its
 // own image rather than pulling the published one: a `build: .` service with a
@@ -371,14 +382,20 @@ trap 'rm -f -- "$marker"' EXIT
 sleep 1
 if [ -n "$1" ]; then DOCKER_CONFIG=$1; export DOCKER_CONFIG; fi
 cd "$2" || exit 1
+workdir=$2
 svc=$3
-shift 4
+wrapper=$5
+shift 5
+dc() {
+  if [ -n "$wrapper" ]; then "$wrapper" --workdir "$workdir" -- docker compose "$@"
+  else docker compose "$@"; fi
+}
 if [ -n "$svc" ]; then
-  docker compose "$@" pull --ignore-buildable "$svc"
-  docker compose "$@" up -d --build "$svc"
+  dc "$@" pull --ignore-buildable "$svc"
+  dc "$@" up -d --build "$svc"
 else
-  docker compose "$@" pull --ignore-buildable
-  docker compose "$@" up -d --build
+  dc "$@" pull --ignore-buildable
+  dc "$@" up -d --build
 fi
 `;
 
@@ -393,14 +410,17 @@ trap 'rm -f -- "$marker"' EXIT
 sleep 1
 if [ -n "$1" ]; then DOCKER_CONFIG=$1; export DOCKER_CONFIG; fi
 cd "$2" || exit 1
-shift 4
-docker compose "$@" restart
+workdir=$2
+wrapper=$5
+shift 5
+if [ -n "$wrapper" ]; then "$wrapper" --workdir "$workdir" -- docker compose "$@" restart
+else docker compose "$@" restart; fi
 `;
 
 // Replacing or restarting kissd itself would kill the process mid-request, so
 // the compose run is handed to the host (via PID 1's namespaces) and detached —
 // it outlives this container going away.
-function runSelfDetached(script, info, configDir, marker) {
+function runSelfDetached(script, info, configDir, marker, wrapper) {
   const child = spawn(
     'nsenter',
     [
@@ -420,6 +440,7 @@ function runSelfDetached(script, info, configDir, marker) {
       info.workdir,
       info.service || '',
       marker,
+      wrapper || '',
       ...composeFlags(info),
     ],
     { detached: true, stdio: 'ignore' },
@@ -442,6 +463,8 @@ async function selfConfigDir() {
 // `info` may describe one service or a whole project; without a service name
 // the run covers every service.
 async function selfMaintenance(script, info) {
+  // Checked before the marker is written: a bad wrapper refuses the run.
+  const wrapper = composeWrapper();
   const data = await selfDataHostPath();
   if (!data) throw Error('Cannot locate the persistent maintenance marker on the host');
   const local = selfMaintenanceFile();
@@ -451,7 +474,13 @@ async function selfMaintenance(script, info) {
     { mode: 0o600, flag: 'wx' },
   );
   try {
-    await runSelfDetached(script, info, await selfConfigDir(), data + local.slice(DATA_DIR.length));
+    await runSelfDetached(
+      script,
+      info,
+      await selfConfigDir(),
+      data + local.slice(DATA_DIR.length),
+      wrapper,
+    );
   } catch (error) {
     await fs.rm(local, { force: true });
     throw error;

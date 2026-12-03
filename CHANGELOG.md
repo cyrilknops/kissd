@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-03
+
+- Add the optional `KISSD_COMPOSE_WRAPPER` setting for hosts that inject secrets at deploy time (Infisical, Doppler). When it is set, every compose run (container and project update, Save & apply, Restart all, guarded updates and the self-update) goes through `<wrapper> --workdir <project dir> -- docker compose …` on the host, so the panel no longer recreates containers with empty variables. Read the path only from the environment, refuse unsafe values, map the registry login config to its host path, and leave behavior unchanged when the setting is empty. Add unit tests for the helper and for each compose path.
+
 ## 2026-11-03
 
 - Fix false guarded-update backup failures for larger PostgreSQL dumps: drain archive input after `pg_restore --list` finishes, preserve its failure status, and keep all service changes gated on successful verification. Name the failing backup step without exposing database stderr. Add regressions for early successful exit and invalid archives.

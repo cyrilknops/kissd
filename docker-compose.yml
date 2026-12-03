@@ -35,6 +35,9 @@ services:
       NTFY_TOKEN: ${NTFY_TOKEN:-}
       REPO_DIR: ${REPO_DIR:-/srv/docker}
       HOSTNAME_FQDN: ${HOSTNAME_FQDN:-docker-host}
+      # Optional host command that wraps every compose run (secrets managers).
+      # Read only from here, never from Settings: it runs as root on the host.
+      KISSD_COMPOSE_WRAPPER: ${KISSD_COMPOSE_WRAPPER:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Mounted at the SAME path as on the host so that the relative bind
