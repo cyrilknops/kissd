@@ -235,6 +235,22 @@ export default function Compose() {
                   </span>
                 </div>
               )}
+              {(p.pins || p.pinsError) && (
+                <div className="compose-secrets">
+                  {p.pins ? (
+                    <span
+                      className="pill healthy"
+                      title="kissd.pins.yml sets the approved image digests. kissd adds it last to each compose run. Only a guarded update writes it."
+                    >
+                      Images pinned by kissd
+                    </span>
+                  ) : (
+                    <span className="pill unhealthy" title={p.pinsError}>
+                      Invalid kissd.pins.yml
+                    </span>
+                  )}
+                </div>
+              )}
               {p.files.map((f) => (
                 <button
                   key={f}

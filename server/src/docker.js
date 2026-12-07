@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import { selfMaintenanceFile } from './guarded-updates.js';
 import * as registry from './registry.js';
 import { maskStream } from './infisical.js';
+import { composeFileArgs } from './pins.js';
 
 export const docker = new Docker({ socketPath: '/var/run/docker.sock' });
 
@@ -291,7 +292,7 @@ export async function detail(id) {
 export function composeFlags(info) {
   const flags = [];
   if (info.project) flags.push('-p', info.project);
-  for (const f of info.files || []) flags.push('-f', f);
+  flags.push(...composeFileArgs(info));
   return flags;
 }
 

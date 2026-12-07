@@ -389,6 +389,11 @@ with the existing database; schema-breaking releases need separate handling.
 Other projects retain their normal controls, with failed image pulls stopping the update. See the
 [setup, approval and recovery guide](docs/guarded-updates.md).
 
+Is the compose file in git? Keep `:latest` in it and add `kissd.pins.yml` next to it
+(mode 600, in `.gitignore`). kissd adds that file last to each compose run, so the
+pinned digests win. A guarded update writes the new digests to the pins file, so the
+tracked file never changes and `git pull` keeps working.
+
 You can approve in the UI too: **Settings → Guarded projects**. When a guarded update
 stops because the configuration changed, review the masked diff there and click
 **Accept configuration**. Loadout projects also get **Approve release** and **Create

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { parse } from 'yaml';
 // A missing guarded engine is the intended RED state for this new deployment contract.
 const module = await import('../src/guarded-updates.js').catch(() => null);
 const ref = (c) => `registry.test/${c === 'b' || c === 'd' ? 'web' : 'api'}@sha256:${c.repeat(64)}`;
@@ -33,6 +34,30 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
     },
   };
   await fs.writeFile(file, JSON.stringify(config), { mode: 0o600 });
+  // Pins mode: the tracked file keeps tags, kissd.pins.yml holds the digests.
+  const pinsFile = path.join(dir, 'kissd.pins.yml');
+  if (options.pins) {
+    const tagged = structuredClone(config);
+    for (const s of ['api-a', 'api-b', 'web'])
+      tagged.services[s].image = config.services[s].image.split('@')[0] + ':latest';
+    await fs.writeFile(file, JSON.stringify(tagged), { mode: 0o644 });
+    await fs.writeFile(
+      pinsFile,
+      'services:\n' +
+        ['api-a', 'api-b', 'web']
+          .map((s) => `  ${s}:\n    image: ${config.services[s].image}\n`)
+          .join(''),
+      { mode: 0o600 },
+    );
+  }
+  // What `docker compose config` resolves: the files given with -f, in order.
+  const resolved = async (argv) => {
+    const cfg = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (argv.includes(pinsFile))
+      for (const [s, v] of Object.entries(parse(await fs.readFile(pinsFile, 'utf8')).services))
+        cfg.services[s].image = v.image;
+    return cfg;
+  };
   await fs.writeFile(path.join(dir, '.env'), 'PRIVATE=fixture-secret\n', { mode: 0o600 });
   const services = ['api-a', 'api-b', 'web'];
   const policy = {
@@ -106,8 +131,7 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
       if (options.latest && !options.pullFail) return { stdout: '' };
       throw Error('pull failed: fixture-private-detail');
     }
-    if (argv.includes('config'))
-      return { stdout: JSON.stringify(JSON.parse(await fs.readFile(file, 'utf8'))) };
+    if (argv.includes('config')) return { stdout: JSON.stringify(await resolved(argv)) };
     if (argv.some((a) => a.includes('pg_dump'))) {
       if (options.backupFail) throw Error('backup failed');
       await fs.writeFile(
@@ -130,7 +154,7 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
     }
     if (argv.includes('up')) {
       const service = argv.at(-1);
-      const cfg = JSON.parse(await fs.readFile(file, 'utf8'));
+      const cfg = await resolved(argv);
       containers[service].Config.Image = cfg.services[service].image;
       containers[service].Image = 'sha256:' + cfg.services[service].image.split(':').at(-1);
       containers[service].State.StartedAt = 'after';
@@ -146,6 +170,7 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
     project: 'fixture',
     workdir: dir,
     files: [file],
+    pins: options.pins ? pinsFile : null,
     services: ['db', ...services],
     hasSelf: false,
   };
@@ -165,6 +190,8 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
   return {
     dir,
     file,
+    pinsFile,
+    run,
     config,
     policy,
     project,
@@ -527,4 +554,84 @@ test('journal write failure after a replacement still rolls back and retains the
   );
   assert.equal(f.containers['api-b'].Config.Image, ref('a'));
   await assert.rejects(module.assertIdle(f.project), /recovery/i);
+});
+
+// Pins mode: the tracked compose file keeps `:latest`; kissd.pins.yml holds the digests.
+const pinsOf = async (f) =>
+  Object.fromEntries(
+    Object.entries(parse(await fs.readFile(f.pinsFile, 'utf8')).services).map(([s, v]) => [
+      s,
+      v.image,
+    ]),
+  );
+async function pinsAtRunning(f) {
+  const running = { 'api-a': ref('a'), 'api-b': ref('a'), web: ref('b') };
+  await fs.writeFile(
+    f.pinsFile,
+    'services:\n' +
+      Object.entries(running)
+        .map(([s, img]) => `  ${s}:\n    image: ${img}\n`)
+        .join(''),
+  );
+  f.policy.approvedRevision = 'f'.repeat(40);
+  f.policy.approvedImages = running;
+}
+test('pins mode writes the new digests to the pins file and never to the tracked file', async (t) => {
+  const f = await fixture(t, { latest: true, pins: true });
+  await pinsAtRunning(f);
+  const tracked = await fs.readFile(f.file, 'utf8');
+  await f.updater.update(f.project, f.policy, () => {});
+  assert.equal(await fs.readFile(f.file, 'utf8'), tracked);
+  assert.deepEqual(await pinsOf(f), { 'api-a': ref('c'), 'api-b': ref('c'), web: ref('d') });
+  assert.equal((await fs.stat(f.pinsFile)).mode & 0o777, 0o600);
+  assert.equal(f.containers['api-a'].Config.Image, ref('c'));
+  const composeRuns = f.calls.filter((a) => a[0] === 'docker' && a[1] === 'compose');
+  assert(composeRuns.length > 0);
+  for (const a of composeRuns) {
+    const files = a.flatMap((v, i) => (a[i - 1] === '-f' ? [v] : []));
+    assert.deepEqual(files, [f.file, f.pinsFile]);
+  }
+});
+test('pins mode rollback restores the previous digests in the pins file', async (t) => {
+  const f = await fixture(t, { latest: true, pins: true, upFail: true });
+  await pinsAtRunning(f);
+  const tracked = await fs.readFile(f.file, 'utf8');
+  const before = await pinsOf(f);
+  await assert.rejects(f.updater.update(f.project, f.policy, () => {}), /rolled back/);
+  assert.equal(await fs.readFile(f.file, 'utf8'), tracked);
+  assert.deepEqual(await pinsOf(f), before);
+  assert.equal(f.containers['api-a'].Config.Image, ref('a'));
+});
+test('pins mode keeps the configuration hash of the tagged file', async (t) => {
+  const f = await fixture(t, { pins: true });
+  const tagged = JSON.parse(await fs.readFile(f.file, 'utf8'));
+  assert.equal(module.configurationHash(tagged, f.policy.services), f.policy.configurationHash);
+  await f.updater.update(f.project, f.policy, () => {});
+  assert.equal(f.calls.filter((a) => a.includes('up')).length, 3);
+});
+test('pins mode refuses a guarded service without a pinned digest', async (t) => {
+  const f = await fixture(t, { pins: true });
+  await fs.writeFile(f.pinsFile, `services:\n  web:\n    image: ${ref('d')}\n`);
+  await assert.rejects(f.updater.update(f.project, f.policy, () => {}), /pinned by digest/);
+  assert(!f.calls.some((a) => a.includes('up')));
+});
+test('pins mode refuses a broken pins file before any compose run', async (t) => {
+  const f = await fixture(t, { pins: true });
+  const project = { ...f.project, pins: null, pinsError: 'kissd.pins.yml is not valid YAML' };
+  await assert.rejects(f.updater.update(project, f.policy, () => {}), /pins/);
+  assert(!f.calls.some((a) => a[1] === 'compose'));
+});
+test('pins mode stops when the pins file changes during the update', async (t) => {
+  const f = await fixture(t, { latest: true, pins: true });
+  await pinsAtRunning(f);
+  const updater = module.createGuardedUpdater({
+    run: async (argv, opts) => {
+      if (argv[0] === 'fixture-order') await fs.appendFile(f.pinsFile, '# owner edit\n');
+      return f.run(argv, opts);
+    },
+    inspect: async (service) => structuredClone(f.containers[service]),
+    sleep: async () => {},
+  });
+  await assert.rejects(updater.update(f.project, f.policy, () => {}), /changed externally/);
+  assert(!f.calls.some((a) => a.includes('up')));
 });

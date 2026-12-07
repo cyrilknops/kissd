@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseDocument } from 'yaml';
 import { validTracking, resolveLatest } from './latest-images.js';
+import { composeFileArgs, parsePins } from './pins.js';
 
 const MAX = 512 * 1024;
 const active = new Map();
@@ -278,10 +279,22 @@ function compose(project, sub, extra = []) {
     project.workdir,
     '-p',
     project.project,
-    ...project.files.flatMap((f) => ['-f', f]),
+    ...composeFileArgs(project),
     sub,
     ...extra,
   ];
+}
+// The file that a release and a rollback write: the pins file when the project
+// has one, else the compose file (the image refs in it). With a pins file, the
+// tracked compose file never changes.
+function pinTarget(project) {
+  return project.pins || project.files[0];
+}
+// The new content of the pin target. A pins file must stay a valid pins file.
+function pinned(project, source, refs) {
+  const content = pinnedCompose(source, refs);
+  if (project.pins) parsePins(content);
+  return content;
 }
 function fingerprint(x) {
   return { image: x.Image, started: x.State.StartedAt, restarts: x.RestartCount, mounts: x.Mounts };
@@ -290,6 +303,7 @@ async function sourceState(project) {
   const values = {};
   for (const file of [
     ...project.files,
+    ...(project.pins ? [project.pins] : []),
     path.join(project.workdir, '.env'),
     path.join(project.workdir, 'kissd-update.json'),
   ]) {
@@ -299,7 +313,8 @@ async function sourceState(project) {
         throw Error('Invalid deployment source');
       values[file] = await fs.readFile(file, 'utf8');
     } catch (e) {
-      if (e.code === 'ENOENT' && !project.files.includes(file)) values[file] = null;
+      if (e.code === 'ENOENT' && !project.files.includes(file) && file !== project.pins)
+        values[file] = null;
       else throw e;
     }
   }
@@ -311,8 +326,9 @@ async function unchanged(project, state) {
       'Deployment configuration changed externally; automatic rollback requires manual recovery',
     );
 }
-function oldCompose(source, old) {
-  return pinnedCompose(
+function oldCompose(project, source, old) {
+  return pinned(
+    project,
     source,
     Object.fromEntries(Object.entries(old).map(([s, x]) => [s, x.Config.Image])),
   );
@@ -417,7 +433,7 @@ export function createGuardedUpdater({
       old,
       desired,
       protectedBefore,
-      fileMode: (await fs.stat(project.files[0])).mode & 0o777,
+      fileMode: project.pins ? 0o600 : (await fs.stat(project.files[0])).mode & 0o777,
       changed: policy.services.filter((s) => old[s].Image !== desired[s].Id),
     };
   }
@@ -447,7 +463,7 @@ export function createGuardedUpdater({
     return value;
   }
   async function backup(project, policy, plan, job, emit) {
-    const prior = oldCompose(plan.state[project.files[0]], plan.old);
+    const prior = oldCompose(project, plan.state[pinTarget(project)], plan.old);
     await fs.writeFile(path.join(job.dir, 'rollback-compose.yml'), prior, { mode: 0o600 });
     for (const [file, value] of Object.entries(plan.state))
       if (value !== null)
@@ -539,8 +555,8 @@ export function createGuardedUpdater({
     emit('Update failed. Rolling application images back…\n');
     try {
       await unchanged(project, plan.state);
-      await atomic(project.files[0], prior, plan.fileMode);
-      const state = { ...plan.state, [project.files[0]]: prior };
+      await atomic(pinTarget(project), prior, plan.fileMode);
+      const state = { ...plan.state, [pinTarget(project)]: prior };
       for (const service of [...touched].reverse()) {
         await unchanged(project, state);
         await replace(project, policy, service, plan.old[service].Image);
@@ -586,10 +602,11 @@ export function createGuardedUpdater({
     });
     emit('Database archive verified. Starting sequential update.\n');
     if (plan.latest) {
-      const source = pinnedCompose(plan.state[project.files[0]], plan.latest.refs);
+      const target = pinTarget(project);
+      const source = pinned(project, plan.state[target], plan.latest.refs);
       await unchanged(project, plan.state);
-      await atomic(project.files[0], source, plan.fileMode);
-      plan.state = { ...plan.state, [project.files[0]]: source };
+      await atomic(target, source, plan.fileMode);
+      plan.state = { ...plan.state, [target]: source };
     }
     const touched = [];
     try {

@@ -31,6 +31,7 @@ import {
   readSnapshot,
   diffConfigs,
 } from './config-diff.js';
+import { composeFileArgs } from './pins.js';
 
 export const CI_RUN = /^https:\/\/github\.com\/iwg-it\/iwg\/actions\/runs\/\d+$/;
 const PIN = /^.+@sha256:[a-f0-9]{64}$/;
@@ -83,7 +84,7 @@ function composeConfigArgs(project) {
     project.workdir,
     '-p',
     project.project,
-    ...project.files.flatMap((f) => ['-f', f]),
+    ...composeFileArgs(project),
     'config',
     '--format',
     'json',

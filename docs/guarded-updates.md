@@ -18,6 +18,40 @@ independently verify GitHub CI or prove that a future migration is compatible wi
 rollback. Publish compatible releases to `latest`; handle destructive schema changes
 separately. Credentials stay in kissd's registry settings.
 
+## Pins file for a compose file in git
+
+Use a pins file when the compose file is in git. Without it, a guarded update writes
+the image digests into the compose file, and `git pull` then fails on the host.
+
+1. Keep a tag, for example `:latest`, in the tracked compose file.
+2. Put `kissd.pins.yml` next to the compose file. Make it a regular file that only
+   its owner can write (mode 600). Add it to `.gitignore`.
+3. Write one digest image for each application service in it:
+
+   ```yaml
+   services:
+     api:
+       image: registry.example/api@sha256:<64 hex characters>
+   ```
+
+kissd adds the pins file last to each compose run of the project: Save & apply,
+Update, Restart, the container Update, approval and guarded updates. Compose merges
+the files in order, so the pinned digest replaces the tag. The configuration hash
+does not change, because it excludes the application image fields.
+
+A guarded update then writes the new digests to the pins file, not to the compose
+file. A rollback writes the previous digests to the pins file. The tracked compose
+file never changes on the host.
+
+The pins file may contain only `services.<name>.image` with a digest reference.
+kissd refuses to run any compose command for the project when the file is a
+symlink, is larger than 64 KB, can be written by the group or others, or has other
+content. The Compose page shows "Images pinned by kissd" or "Invalid kissd.pins.yml".
+The Compose page cannot open or edit the pins file.
+
+Before you add a pins file to a running project, write the digests of the running
+images. Then the first compose run with the pins file changes nothing.
+
 ## Loadout approval
 
 First set the desired API/replica/web image digests in the Compose file and pull
@@ -141,13 +175,13 @@ PostgreSQL tools. It does not install host software or send release emails.
    the header/table of contents; its input is drained after the command exits so a
    larger valid dump does not cause a broken-pipe failure. A nonzero listing result
    still blocks the update. This check does not perform a full restore rehearsal.
-4. In latest mode, write the resolved application pins to the Compose file only
-   after backup verification. Replace each selected service with
+4. In latest mode, write the resolved application pins to the Compose file, or to
+   `kissd.pins.yml` when the project has one, only after backup verification. Replace each selected service with
    `up -d --no-deps --pull never`. Wait for its
    Docker healthcheck when present, run application health checks, and verify its
    image and restart count. No project-wide `up` runs in this path.
 5. If a replacement or health gate fails, write the actual previous image pins back
-   to the Compose file and restore touched services in reverse order. Verify health
+   to the Compose file (or the pins file) and restore touched services in reverse order. Verify health
    and protected services again. A failed update is reported as failed even when
    rollback succeeds. The Compose file then points at the previous images; review the
    failure before retrying. Latest mode resolves the tags again on the next click;
