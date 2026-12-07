@@ -14,6 +14,7 @@ import {
   SELF_NAME,
 } from './docker.js';
 import * as registry from './registry.js';
+import { withPins, composeFileArgs } from './pins.js';
 import * as settingsStore from './config.js';
 import {
   MARKER,
@@ -72,11 +73,13 @@ export async function projects() {
     if ((c.Names || []).some((n) => n.replace(/^\//, '') === SELF_NAME)) entry.hasSelf = true;
   }
 
-  const result = [...map.values()].map((e) => ({
-    ...e,
-    services: [...e.services].sort(),
-    files: e.files.sort(),
-  }));
+  // withPins() drops kissd.pins.yml from the label files and adds it as `pins`
+  // when it exists, so every compose run puts it last.
+  const result = await Promise.all(
+    [...map.values()].map((e) =>
+      withPins({ ...e, services: [...e.services].sort(), files: e.files.sort() }),
+    ),
+  );
   return (
     await Promise.all(
       result.map(async (p) => ({
@@ -170,10 +173,9 @@ function runCompose(args, cwd, extraEnv) {
   });
 }
 
+// The pins file comes last, so its digests override the tracked image tags.
 function composeArgs(project, sub, extra = []) {
-  const args = ['compose', '-p', project.project];
-  for (const f of project.files) args.push('-f', f);
-  return [...args, sub, ...extra];
+  return ['compose', '-p', project.project, ...composeFileArgs(project), sub, ...extra];
 }
 
 async function backup(project, filePath, content) {

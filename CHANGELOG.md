@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-07
+
+- Add the pins file `kissd.pins.yml` for guarded projects with a compose file in git. The tracked file keeps a tag such as `:latest`. kissd adds the pins file last to each compose run of the project, so the pinned digests win. A guarded update and its rollback write the digests to the pins file, so the tracked file never changes and `git pull` keeps working. The configuration hash stays the same. kissd refuses to run compose when the pins file is a symlink, is too large, can be written by others or holds more than digest images. The Compose page shows the pins state and cannot edit the file. Projects without a pins file work as before.
+
 ## 2026-12-03
 
 - Approve guarded projects in Settings → Guarded projects. Each guarded project gets "Accept configuration", which changes only the configuration hash. Loadout projects also get "Approve release" and "Create policy", with the same checks as the CLI helper. The helper now calls the same server function. Each approval needs the admin password again, keeps the previous policy and sends an ntfy message. A masked diff shows what changed since the last approval, without environment or secret values. New approvals use hash version 2, which counts the Infisical key names, not their values, so a key rotation needs no new approval. Existing policies keep the old hash until you approve them again. A stopped update links to the new section.

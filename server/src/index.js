@@ -14,6 +14,7 @@ import * as system from './system.js';
 import * as claude from './claude.js';
 import * as compose from './compose.js';
 import { secretsFor } from './compose.js';
+import { withPins } from './pins.js';
 import {
   InfisicalError,
   readMarker,
@@ -185,7 +186,8 @@ app.post('/api/containers/:id/update', auth.requireAuth, async (req, res) => {
   try {
     const info = await dockerApi.inspect(req.params.id);
     const name = (info.Name || '').replace(/^\//, '');
-    const compose = dockerApi.composeInfo(info.Config?.Labels || {});
+    const labels = dockerApi.composeInfo(info.Config?.Labels || {});
+    const compose = labels && (await withPins(labels));
 
     if (!compose) {
       return res.status(400).json({
