@@ -12,7 +12,11 @@
 
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="manifest" href="/manifest.webmanifest" />
+    <!-- use-credentials: a browser fetches the manifest without cookies by
+         default. Behind an auth proxy such as Cloudflare Access, that request
+         gets the login redirect instead of the manifest, and the panel cannot
+         be installed as an app. -->
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
 
     <!-- iOS ignores the manifest and reads these instead. -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
