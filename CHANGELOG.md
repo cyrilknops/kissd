@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-15
+
+- Fix the app install behind an auth proxy such as Cloudflare Access. The browser fetched the web app manifest without cookies, so the proxy sent the login page instead, and the browser did not offer the install. The manifest link now sends the cookies (`crossorigin="use-credentials"`).
+
 ## 2026-12-07
 
 - Add the pins file `kissd.pins.yml` for guarded projects with a compose file in git. The tracked file keeps a tag such as `:latest`. kissd adds the pins file last to each compose run of the project, so the pinned digests win. A guarded update and its rollback write the digests to the pins file, so the tracked file never changes and `git pull` keeps working. The configuration hash stays the same. kissd refuses to run compose when the pins file is a symlink, is too large, can be written by others or holds more than digest images. The Compose page shows the pins state and cannot edit the file. Projects without a pins file work as before.

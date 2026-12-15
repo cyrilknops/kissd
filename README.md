@@ -81,6 +81,10 @@ button) gives you a standalone app with no browser chrome. Opening it offline
 shows the panel rather than a browser error page — it just has no data until
 the server is reachable again.
 
+The install also works behind an auth proxy such as Cloudflare Access: the page
+asks for the manifest with its cookies (`crossorigin="use-credentials"`), so the
+proxy lets the request through.
+
 The service worker caches only the app shell and its hashed assets. Nothing
 under `/api/` is ever cached, so you are never looking at a stale container
 list, and no authenticated response is written to disk.
