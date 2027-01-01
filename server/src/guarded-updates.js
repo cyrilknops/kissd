@@ -326,6 +326,27 @@ async function unchanged(project, state) {
       'Deployment configuration changed externally; automatic rollback requires manual recovery',
     );
 }
+const HASH_LABEL = 'com.docker.compose.config-hash';
+// How many earlier runs kissd reads to find the previous settings.
+const MAX_RUNS = 50;
+// The compose files that earlier guarded updates saved, newest first.
+async function savedComposeFiles(project) {
+  const root = path.join(project.workdir, '.kissd');
+  const name = path.basename(project.files[0]) + '.private';
+  const runs = [];
+  for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(root, entry.name, name);
+    try {
+      const s = await fs.lstat(file);
+      if (s.isFile() && s.size <= MAX) runs.push({ file, time: s.mtimeMs });
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  }
+  runs.sort((a, b) => b.time - a.time);
+  return Promise.all(runs.slice(0, MAX_RUNS).map((x) => fs.readFile(x.file, 'utf8')));
+}
 function oldCompose(project, source, old) {
   return pinned(
     project,
@@ -397,7 +418,58 @@ export function createGuardedUpdater({
       throw Error('Image revision does not match the approved release');
     return value;
   }
-  async function prepare(project, policy, emit) {
+  // The config hash that compose gives each service for these file contents. The
+  // files go to the private run directory, so the project files do not change.
+  async function serviceHashes(project, job, source, pins) {
+    const file = path.join(job.dir, 'compare-compose.yml');
+    const pinsFile = path.join(job.dir, 'compare-pins.yml');
+    try {
+      await fs.writeFile(file, source, { mode: 0o600 });
+      if (pins) await fs.writeFile(pinsFile, pins, { mode: 0o600 });
+      const view = { ...project, files: [file], pins: pins ? pinsFile : null };
+      const { stdout } = await run(compose(view, 'config', ['--hash', '*']), {
+        cwd: project.workdir,
+      });
+      return Object.fromEntries(
+        stdout
+          .trim()
+          .split('\n')
+          .map((line) => line.trim().split(/\s+/)),
+      );
+    } finally {
+      await fs.rm(file, { force: true });
+      await fs.rm(pinsFile, { force: true });
+    }
+  }
+  // Compares the settings of each container with the compose file. Both sides use
+  // the running image, so only a change of the settings counts. Compose stores the
+  // hash of the settings in a label when it makes a container.
+  async function settingsState(project, policy, state, containers, job) {
+    const images = Object.fromEntries(policy.services.map((s) => [s, containers[s]]));
+    const source = state[project.files[0]];
+    const prior = oldCompose(project, state[pinTarget(project)], images);
+    const hashesOf = (content) =>
+      project.pins
+        ? serviceHashes(project, job, content, prior)
+        : serviceHashes(project, job, oldCompose(project, content, images));
+    const label = (s) => containers[s].Config.Labels?.[HASH_LABEL];
+    const now = await hashesOf(source);
+    const changed = Object.keys(containers).filter((s) => label(s) && now[s] !== label(s));
+    let previous = null;
+    if (changed.some((s) => policy.services.includes(s)))
+      for (const content of new Set(await savedComposeFiles(project))) {
+        // Only a file that gives the exact hash of each container is the previous one.
+        try {
+          const hashes = await hashesOf(content);
+          if (policy.services.every((s) => hashes[s] === label(s))) {
+            previous = project.pins ? content : oldCompose(project, content, images);
+            break;
+          }
+        } catch {}
+      }
+    return { changed, previous };
+  }
+  async function prepare(project, policy, emit, job) {
     if (project.hasSelf || project.files.length !== 1)
       throw Error('Guarded updates require one compose file and cannot replace kissd itself');
     const state = await sourceState(project);
@@ -413,6 +485,7 @@ export function createGuardedUpdater({
     const latest = policy.imageTags ? await resolveLatest(policy, cfg, run, emit) : null;
     const old = {},
       desired = {},
+      others = {},
       protectedBefore = {};
     for (const service of policy.services) {
       const ref = cfg.services?.[service]?.image;
@@ -425,8 +498,12 @@ export function createGuardedUpdater({
       if (!old[service].State.Running) throw Error('Current release is not running');
       desired[service] = latest ? latest.images[service] : await image(service, ref, policy, emit);
     }
-    for (const service of Object.keys(cfg.services).filter((s) => !policy.services.includes(s)))
-      protectedBefore[service] = fingerprint(await inspect(service, project));
+    for (const service of Object.keys(cfg.services).filter((s) => !policy.services.includes(s))) {
+      others[service] = await inspect(service, project);
+      protectedBefore[service] = fingerprint(others[service]);
+    }
+    const settings = await settingsState(project, policy, state, { ...old, ...others }, job);
+    const settingsChanged = policy.services.filter((s) => settings.changed.includes(s));
     return {
       state,
       latest,
@@ -434,7 +511,12 @@ export function createGuardedUpdater({
       desired,
       protectedBefore,
       fileMode: project.pins ? 0o600 : (await fs.stat(project.files[0])).mode & 0o777,
-      changed: policy.services.filter((s) => old[s].Image !== desired[s].Id),
+      settingsChanged,
+      previousSettings: settings.previous,
+      protectedSettings: settings.changed.filter((s) => !policy.services.includes(s)),
+      changed: policy.services.filter(
+        (s) => old[s].Image !== desired[s].Id || settingsChanged.includes(s),
+      ),
     };
   }
   async function protectedCheck(project, plan) {
@@ -547,22 +629,43 @@ export function createGuardedUpdater({
     if (current.Image !== expected || current.RestartCount !== 0)
       throw Error('Image or restart verification failed');
   }
+  // Runs work while the compose file holds the previous settings, then puts the
+  // file back. Compose records the file path in the container labels, so the
+  // content must be in the real file. The write keeps the owner and the mode.
+  async function withSettings(project, content, state, work) {
+    const file = project.files[0];
+    await fs.writeFile(file, content);
+    try {
+      await work({ ...state, [file]: content });
+    } finally {
+      // Do not overwrite an edit that somebody made in the meantime.
+      if ((await fs.readFile(file, 'utf8')) === content) await fs.writeFile(file, state[file]);
+    }
+  }
   async function rollback(project, policy, plan, prior, touched, job, emit) {
     // A failed journal write must never prevent an attempt to recover changed replicas.
     try {
       await job.record({ status: 'rolling-back', touched: [...touched] });
     } catch {}
     emit('Update failed. Rolling application images back…\n');
+    const settingsLost =
+      !plan.previousSettings && plan.settingsChanged.some((s) => touched.includes(s));
     try {
       await unchanged(project, plan.state);
       await atomic(pinTarget(project), prior, plan.fileMode);
       const state = { ...plan.state, [pinTarget(project)]: prior };
-      for (const service of [...touched].reverse()) {
-        await unchanged(project, state);
-        await replace(project, policy, service, plan.old[service].Image);
-      }
+      const restore = async (expected) => {
+        for (const service of [...touched].reverse()) {
+          await unchanged(project, expected);
+          await replace(project, policy, service, plan.old[service].Image);
+        }
+      };
+      if (plan.previousSettings) await withSettings(project, plan.previousSettings, state, restore);
+      else await restore(state);
       await protectedCheck(project, plan);
       emit('Previous application images restored. PostgreSQL data was not restored.\n');
+      if (plan.previousSettings) emit('Previous settings restored in the containers.\n');
+      if (settingsLost) emit('The previous settings were not restored.\n');
     } catch {
       const error = Error(
         'Automatic rollback could not complete. Manual recovery required; inspect ' + job.dir,
@@ -570,16 +673,26 @@ export function createGuardedUpdater({
       error.recoveryRequired = true;
       throw error;
     }
-    const error = Error('Update failed and was rolled back');
+    const error = Error(
+      settingsLost
+        ? 'Update failed. The images were rolled back, but the previous settings were not restored'
+        : 'Update failed and was rolled back',
+    );
     error.rolledBack = true;
     throw error;
   }
   async function execute(project, policy, emit, job) {
-    const plan = await prepare(project, policy, emit);
+    const plan = await prepare(project, policy, emit, job);
     if (plan.latest)
       await job.record({ revision: plan.latest.revision, targetImages: plan.latest.refs });
     await check(policy.preflight, project);
     await healthy(project, policy);
+    if (plan.protectedSettings.length)
+      emit(
+        'Settings changed, but a guarded update does not replace: ' +
+          plan.protectedSettings.join(', ') +
+          '\n',
+      );
     if (!plan.changed.length) {
       await unchanged(project, plan.state);
       await protectedCheck(project, plan);
@@ -596,11 +709,18 @@ export function createGuardedUpdater({
     await job.record({
       status: 'backup-verified',
       order: sequence,
+      settingsChanged: plan.settingsChanged,
+      previousSettingsFound: Boolean(plan.previousSettings),
       previousImages: Object.fromEntries(
         Object.entries(plan.old).map(([s, x]) => [s, x.Config.Image]),
       ),
     });
     emit('Database archive verified. Starting sequential update.\n');
+    if (plan.settingsChanged.length) {
+      emit('Changed settings: ' + plan.settingsChanged.join(', ') + '\n');
+      if (!plan.previousSettings)
+        emit('Warning: the previous settings are not saved. A rollback restores only the images.\n');
+    }
     if (plan.latest) {
       const target = pinTarget(project);
       const source = pinned(project, plan.state[target], plan.latest.refs);
@@ -616,6 +736,11 @@ export function createGuardedUpdater({
         await job.record({ status: 'updating', service, touched: [...touched] });
         emit('Updating ' + service + '…\n');
         await replace(project, policy, service, plan.desired[service].Id);
+        if (
+          plan.settingsChanged.includes(service) &&
+          (await inspect(service, project)).Id === plan.old[service].Id
+        )
+          throw Error('The changed settings were not applied to ' + service);
         await protectedCheck(project, plan);
       }
       await unchanged(project, plan.state);

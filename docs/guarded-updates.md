@@ -166,8 +166,9 @@ PostgreSQL tools. It does not install host software or send release emails.
    or unpinned current images. Resolve latest tags once when configured, or enforce
    the exact approved digests and revision in approved-pin mode.
 2. Resolve the current containers and record protected services. Run preflight and
-   health checks. If the target images are already running, report a healthy
-   no-op without restarting services or creating a database dump.
+   health checks. If the target images and the accepted settings are already
+   running, report a healthy no-op without restarting services or creating a
+   database dump. See [Settings changes](#settings-changes).
 3. Save private Compose/environment/policy snapshots and prepare the actual old
    running image pins for rollback. Check free space against PostgreSQL database
    size with additional headroom. Create a custom-format dump and verify its archive
@@ -186,6 +187,27 @@ PostgreSQL tools. It does not install host software or send release emails.
    rollback succeeds. The Compose file then points at the previous images; review the
    failure before retrying. Latest mode resolves the tags again on the next click;
    approved-pin mode requires restoring the desired pins before retrying.
+
+### Settings changes
+
+A guarded update also replaces a service when only its settings changed, for example
+an environment value, a port or a volume. Accept the configuration first, then run
+the guarded update. A new release is not necessary.
+
+- Compose stores a hash of the settings in a label of each container. kissd compares
+  this label with `docker compose config --hash`, with the running image on both
+  sides. A new secret value changes the hash too, so the next guarded update applies it.
+- The path is the same: backup, one service at a time, health checks, rollback.
+- kissd never replaces a service outside the policy, such as the database. It reports
+  that the settings of this service changed.
+- Each update saves the compose file in its private run directory. For a rollback,
+  kissd finds the saved file that gives the exact hash of each running container. It
+  puts this content in the compose file, restores the containers, and puts the accepted
+  file back.
+- When no saved file matches (for example after a key rotation), kissd gives a warning
+  before it starts. A rollback then restores only the images, not the settings.
+- After a rollback, the accepted configuration still holds the bad setting. Correct it
+  before the next update.
 
 The dashboard disables bulk restart and individual updates for guarded projects.
 Save & guarded update / Save & update latest uses the same guarded path. Direct API calls have the same

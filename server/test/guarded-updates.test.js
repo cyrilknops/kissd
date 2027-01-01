@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { parse } from 'yaml';
 // A missing guarded engine is the intended RED state for this new deployment contract.
@@ -52,12 +53,15 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
   }
   // What `docker compose config` resolves: the files given with -f, in order.
   const resolved = async (argv) => {
-    const cfg = JSON.parse(await fs.readFile(file, 'utf8'));
-    if (argv.includes(pinsFile))
-      for (const [s, v] of Object.entries(parse(await fs.readFile(pinsFile, 'utf8')).services))
+    const files = argv.filter((_, i) => argv[i - 1] === '-f');
+    const cfg = JSON.parse(await fs.readFile(files[0], 'utf8'));
+    for (const pins of files.slice(1))
+      for (const [s, v] of Object.entries(parse(await fs.readFile(pins, 'utf8')).services))
         cfg.services[s].image = v.image;
     return cfg;
   };
+  // Stands in for the config hash that compose puts in a label.
+  const serviceHash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   await fs.writeFile(path.join(dir, '.env'), 'PRIVATE=fixture-secret\n', { mode: 0o600 });
   const services = ['api-a', 'api-b', 'web'];
   const policy = {
@@ -94,8 +98,14 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
       },
     ]),
   );
+  for (const [n, x] of Object.entries(containers))
+    x.Config.Labels['com.docker.compose.config-hash'] = serviceHash({
+      ...config.services[n],
+      image: x.Config.Image,
+    });
   const calls = [];
   let healthFailures = 0;
+  let recreated = 0;
   const run = async (argv, opts = {}) => {
     calls.push([...argv]);
     if (argv[0] === 'fixture-preflight') {
@@ -107,6 +117,8 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
         healthFailures++;
         throw Error('unhealthy');
       }
+      if (options.badSetting && containers['api-b'].TraceRate === options.badSetting)
+        throw Error('unhealthy');
       return { stdout: 'ready' };
     }
     if (argv[0] === 'fixture-order')
@@ -131,7 +143,15 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
       if (options.latest && !options.pullFail) return { stdout: '' };
       throw Error('pull failed: fixture-private-detail');
     }
-    if (argv.includes('config')) return { stdout: JSON.stringify(await resolved(argv)) };
+    if (argv.includes('config')) {
+      const cfg = await resolved(argv);
+      if (!argv.includes('--hash')) return { stdout: JSON.stringify(cfg) };
+      return {
+        stdout: Object.entries(cfg.services)
+          .map(([s, v]) => `${s} ${serviceHash(v)}\n`)
+          .join(''),
+      };
+    }
     if (argv.some((a) => a.includes('pg_dump'))) {
       if (options.backupFail) throw Error('backup failed');
       await fs.writeFile(
@@ -158,6 +178,13 @@ process.stdin.once('data', () => { process.stderr.write('private-database-detail
       containers[service].Config.Image = cfg.services[service].image;
       containers[service].Image = 'sha256:' + cfg.services[service].image.split(':').at(-1);
       containers[service].State.StartedAt = 'after';
+      const next = serviceHash(cfg.services[service]);
+      const labels = containers[service].Config.Labels;
+      if (labels['com.docker.compose.config-hash'] !== next && !options.recreateFails) {
+        containers[service].Id = service + '-' + ++recreated;
+        containers[service].TraceRate = cfg.services[service].environment?.TRACE_RATE;
+        labels['com.docker.compose.config-hash'] = next;
+      }
       if (options.drift && service === 'api-b')
         await fs.writeFile(path.join(dir, '.env'), 'OWNER_EDIT=preserved\n');
       if (options.upFail && service === 'api-b' && cfg.services[service].image === ref('c'))
@@ -355,6 +382,9 @@ test('an already deployed pinned release performs health checks without restarti
   for (const n of f.policy.services) {
     f.containers[n].Config.Image = f.config.services[n].image;
     f.containers[n].Image = 'sha256:' + f.config.services[n].image.split(':').at(-1);
+    f.containers[n].Config.Labels['com.docker.compose.config-hash'] = createHash('sha256')
+      .update(JSON.stringify(f.config.services[n]))
+      .digest('hex');
   }
   await f.updater.update(f.project, f.policy, () => {});
   assert(f.calls.some((a) => a[0] === 'fixture-health'));
@@ -589,7 +619,10 @@ test('pins mode writes the new digests to the pins file and never to the tracked
   assert(composeRuns.length > 0);
   for (const a of composeRuns) {
     const files = a.flatMap((v, i) => (a[i - 1] === '-f' ? [v] : []));
-    assert.deepEqual(files, [f.file, f.pinsFile]);
+    // The settings comparison is read-only and uses private copies of both files.
+    if (a.includes('--hash'))
+      assert.deepEqual(files.map((x) => path.basename(x)), ['compare-compose.yml', 'compare-pins.yml']);
+    else assert.deepEqual(files, [f.file, f.pinsFile]);
   }
 });
 test('pins mode rollback restores the previous digests in the pins file', async (t) => {
@@ -634,4 +667,127 @@ test('pins mode stops when the pins file changes during the update', async (t) =
   });
   await assert.rejects(updater.update(f.project, f.policy, () => {}), /changed externally/);
   assert(!f.calls.some((a) => a.includes('up')));
+});
+
+// A project that runs the approved release, with one saved run from an earlier
+// update, and a new TRACE_RATE for api-b in the accepted configuration.
+async function settingsFixture(t, { saved = true, ...options } = {}) {
+  const f = await fixture(t, options);
+  const source = await fs.readFile(f.file, 'utf8');
+  for (const n of f.policy.services) {
+    const image = f.config.services[n].image;
+    f.containers[n].Config.Image = image;
+    f.containers[n].Image = 'sha256:' + image.split(':').at(-1);
+    f.containers[n].Config.Labels['com.docker.compose.config-hash'] = createHash('sha256')
+      .update(JSON.stringify(f.config.services[n]))
+      .digest('hex');
+  }
+  await fs.mkdir(path.join(f.dir, '.kissd'), { mode: 0o700 });
+  const run = async (name, content) => {
+    const dir = path.join(f.dir, '.kissd', name);
+    await fs.mkdir(dir, { mode: 0o700 });
+    await fs.writeFile(path.join(dir, path.basename(f.file) + '.private'), content);
+  };
+  if (saved) await run('earlier-run', source);
+  const other = JSON.parse(source);
+  other.services['api-b'].environment.TRACE_RATE = '0.5';
+  await run('unrelated-run', JSON.stringify(other));
+  const next = JSON.parse(source);
+  next.services['api-b'].environment.TRACE_RATE = '0.9';
+  await fs.writeFile(f.file, JSON.stringify(next));
+  f.policy.configurationHash = module.configurationHash(next, f.policy.services);
+  const replaced = () => f.calls.filter((a) => a.includes('up')).map((a) => a.at(-1));
+  return { ...f, source, next: JSON.stringify(next), replaced };
+}
+const lastStatus = async (f) => {
+  const root = path.join(f.dir, '.kissd');
+  for (const name of await fs.readdir(root)) {
+    const text = await fs.readFile(path.join(root, name, 'status.json'), 'utf8').catch(() => null);
+    if (text) return JSON.parse(text);
+  }
+  return null;
+};
+for (const pins of [false, true]) {
+  const mode = pins ? 'pins mode' : 'compose mode';
+  test(`${mode}: changed settings replace only the changed service, after a backup`, async (t) => {
+    const f = await settingsFixture(t, { pins });
+    const lines = [];
+    await f.updater.update(f.project, f.policy, (x) => lines.push(x));
+    assert.deepEqual(f.replaced(), ['api-b']);
+    assert.equal(f.containers['api-b'].TraceRate, '0.9');
+    assert(f.calls.some((a) => a.some((v) => v.includes('pg_dump'))));
+    assert.equal(f.containers.db.State.StartedAt, 'before');
+    assert.equal(await fs.readFile(f.file, 'utf8'), f.next);
+    assert.match(lines.join(''), /Changed settings: api-b/);
+    assert.doesNotMatch(lines.join(''), /Warning/);
+    const status = await lastStatus(f);
+    assert.deepEqual(status.settingsChanged, ['api-b']);
+    assert.equal(status.previousSettingsFound, true);
+    // The next run finds nothing to do.
+    f.calls.length = 0;
+    await f.updater.update(f.project, f.policy, () => {});
+    assert.deepEqual(f.replaced(), []);
+  });
+  test(`${mode}: a failed settings change restores the previous settings in the container`, async (t) => {
+    const f = await settingsFixture(t, { pins, badSetting: '0.9' });
+    await fs.chmod(f.file, 0o644);
+    const lines = [];
+    await assert.rejects(
+      f.updater.update(f.project, f.policy, (x) => lines.push(x)),
+      /^Error: Update failed and was rolled back$/,
+    );
+    assert.deepEqual(f.replaced(), ['api-b', 'api-b']);
+    assert.equal(f.containers['api-b'].TraceRate, '0.01');
+    assert.match(lines.join(''), /Previous settings restored/);
+    // The accepted compose file is back, with its mode. Only the run used the old one.
+    assert.deepEqual(JSON.parse(await fs.readFile(f.file, 'utf8')), JSON.parse(f.next));
+    assert.equal((await fs.stat(f.file)).mode & 0o777, 0o644);
+    assert.equal((await lastStatus(f)).status, 'rolled-back');
+  });
+}
+test('a settings change without a saved previous file warns and never claims a full rollback', async (t) => {
+  const f = await settingsFixture(t, { saved: false, pins: true, badSetting: '0.9' });
+  const lines = [];
+  await assert.rejects(
+    f.updater.update(f.project, f.policy, (x) => lines.push(x)),
+    /Manual recovery required/,
+  );
+  assert.match(lines.join(''), /Warning: the previous settings are not saved/);
+  assert.doesNotMatch(lines.join(''), /settings restored/);
+  assert.equal(await fs.readFile(f.file, 'utf8'), f.next);
+  await fs.access(path.join(f.dir, '.kissd', 'update.lock'));
+});
+test('a container that keeps its old settings fails the update', async (t) => {
+  const f = await settingsFixture(t, { recreateFails: true });
+  await assert.rejects(
+    f.updater.update(f.project, f.policy, () => {}),
+    /rolled back/,
+  );
+});
+test('changed settings of a protected service are reported and not applied', async (t) => {
+  const f = await settingsFixture(t);
+  const next = JSON.parse(f.source);
+  next.services.db.shm_size = '1gb';
+  await fs.writeFile(f.file, JSON.stringify(next));
+  f.policy.configurationHash = module.configurationHash(next, f.policy.services);
+  const lines = [];
+  await f.updater.update(f.project, f.policy, (x) => lines.push(x));
+  assert.deepEqual(f.replaced(), []);
+  assert.match(lines.join(''), /does not replace: db/);
+});
+test('a settings rollback does not overwrite an edit that somebody makes meanwhile', async (t) => {
+  const f = await settingsFixture(t, { pins: true, badSetting: '0.9' });
+  const project = { ...f.project };
+  let ups = 0;
+  const updater = module.createGuardedUpdater({
+    run: async (argv, opts) => {
+      const result = await f.run(argv, opts);
+      if (argv.includes('up') && ++ups === 2) await fs.writeFile(f.file, '{"owner":"edit"}');
+      return result;
+    },
+    inspect: async (service) => structuredClone(f.containers[service]),
+    sleep: async () => {},
+  });
+  await assert.rejects(updater.update(project, f.policy, () => {}));
+  assert.equal(await fs.readFile(f.file, 'utf8'), '{"owner":"edit"}');
 });

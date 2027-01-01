@@ -1,5 +1,9 @@
 # Changelog
 
+## 2027-01-01
+
+- Fix guarded updates that ignored a settings change. A guarded update replaced a container only for a new image, so an accepted change to the compose file (for example a new environment value) waited for the next release, and kissd reported a healthy no-op. Now kissd compares the settings of each container with the accepted configuration and replaces the services that differ, with the same backup, health checks and rollback. A rollback also restores the previous settings when a saved compose file matches them exactly; if not, kissd gives a warning before it starts. Services outside the policy, such as the database, are reported and never replaced.
+
 ## 2026-12-15
 
 - Fix the app install behind an auth proxy such as Cloudflare Access. The browser fetched the web app manifest without cookies, so the proxy sent the login page instead, and the browser did not offer the install. The manifest link now sends the cookies (`crossorigin="use-credentials"`).
